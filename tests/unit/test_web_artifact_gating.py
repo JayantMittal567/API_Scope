@@ -8,6 +8,7 @@ its demo artifacts. The /artifacts route must not serve arbitrary project files.
 from __future__ import annotations
 
 import json
+from html.parser import HTMLParser
 from pathlib import Path
 
 from apiscope.web.app import DashboardConfig, create_web_app
@@ -133,6 +134,34 @@ def _write_stale_stockpile_artifacts(directory: Path) -> None:
     )
 
 
+def _visible_html_text(markup: str) -> str:
+    """Return visible page text without script/style or dynamic meta attributes."""
+
+    class VisibleTextParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.hidden_depth = 0
+            self.parts: list[str] = []
+
+        def handle_starttag(
+            self, tag: str, _attrs: list[tuple[str, str | None]]
+        ) -> None:
+            if tag in {"script", "style"}:
+                self.hidden_depth += 1
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in {"script", "style"} and self.hidden_depth:
+                self.hidden_depth -= 1
+
+        def handle_data(self, data: str) -> None:
+            if not self.hidden_depth:
+                self.parts.append(data)
+
+    parser = VisibleTextParser()
+    parser.feed(markup)
+    return " ".join(parser.parts)
+
+
 def test_stale_stockpile_artifacts_do_not_override_generic_artifacts(
     tmp_path: Path,
 ) -> None:
@@ -181,9 +210,18 @@ def test_stale_stockpile_artifacts_are_ignored_without_stockpile_spec(
     client = TestClient(create_web_app(cfg))
 
     planning = client.get("/planning").text
-    assert "No test plan available" in planning
-    assert "PLAN-STALE-STOCKPILE" not in planning
-    assert "205" not in planning
+    planning_content = _visible_html_text(planning)
+    assert "No test plan available" in planning_content
+    for stale_value in (
+        "PLAN-STALE-STOCKPILE",
+        "Stale StockPile Plan",
+        "SC-STALE-1",
+        "Stale StockPile scenario",
+        "listExpenses",
+        "205",
+        "60",
+    ):
+        assert stale_value not in planning_content
 
     intel = client.get("/intelligence").text
     assert "No project intelligence available" in intel

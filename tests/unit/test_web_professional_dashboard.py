@@ -21,7 +21,6 @@ from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import RunRepository
 from apiscope.web.app import DashboardConfig, create_web_app
-from apiscope.web.security import generate_csrf_token, verify_csrf_token
 from tests.conftest import AuthenticatedTestClient as TestClient
 
 
@@ -204,14 +203,11 @@ def test_guided_analysis_api_mutation_fence(tmp_path: Path) -> None:
     app = create_web_app(cfg)
     client = TestClient(app)
 
-    valid_token = generate_csrf_token(secret)
-
     # Allow mutation=True but confirm_isolated_env=False -> 400 Bad Request
     resp = client.post(
         "/api/guided/run",
         json={
             "spec_path": "sample_app/openapi.yaml",
-            "csrf_token": valid_token,
             "allow_mutation": True,
             "confirm_isolated_env": False,
         },
@@ -271,10 +267,9 @@ def test_test_planning_page_and_approval_flow(tmp_path: Path) -> None:
     assert resp_unauth.status_code == 401
 
     # 3. Approve with valid CSRF token
-    valid_token = generate_csrf_token(secret)
     resp_approve = client.post(
         "/api/planning/approve",
-        json={"csrf_token": valid_token},
+        json={},
     )
     assert resp_approve.status_code == 200
     assert resp_approve.json()["status"] == "success"
@@ -451,27 +446,6 @@ def test_stockpile_authentic_artifacts_offline_rendering(
 # ---------------------------------------------------------------------------
 
 
-def test_csrf_token_lifecycle_and_edge_cases() -> None:
-    """Test CSRF token generation, signature validation, expiry, and tampering."""
-    secret = "unit-test-csrf-secret"
-    token = generate_csrf_token(secret, session_id="user-123")
-    assert verify_csrf_token(token, secret, max_age_seconds=3600) is True
-
-    # Wrong secret
-    assert verify_csrf_token(token, "wrong-secret") is False
-
-    # Empty or non-string token
-    assert verify_csrf_token("", secret) is False
-    assert verify_csrf_token(None, secret) is False
-
-    # Tampered token
-    assert verify_csrf_token(token + "tampered", secret) is False
-    assert verify_csrf_token("invalid:base64:token", secret) is False
-
-    # Expired token (simulate with max_age_seconds=-1)
-    assert verify_csrf_token(token, secret, max_age_seconds=-1) is False
-
-
 def test_validate_artifact_filename_branches() -> None:
     """Test filename sanitizer catches traversals, dotfiles, null bytes, and empty inputs."""
     import pytest
@@ -524,24 +498,21 @@ def test_sanitize_display_context_structures() -> None:
 def test_guided_run_error_handling(tmp_path: Path) -> None:
     """Test POST /api/guided/run handles missing spec, bad JSON, and form submissions."""
     db_file = tmp_path / "errors.db"
-    secret = "error-test-secret-012345678901234567"
-    cfg = DashboardConfig(db_path=db_file, base_dir=tmp_path, csrf_secret=secret)
+    cfg = DashboardConfig(db_path=db_file, base_dir=tmp_path)
     app = create_web_app(cfg)
     client = TestClient(app)
-
-    valid_token = generate_csrf_token(secret)
 
     # 1. Missing spec path
     r_no_spec = client.post(
         "/api/guided/run",
-        json={"csrf_token": valid_token, "spec_path": ""},
+        json={"spec_path": ""},
     )
     assert r_no_spec.status_code == 400
 
     # 2. Spec path traversal
     r_trav = client.post(
         "/api/guided/run",
-        json={"csrf_token": valid_token, "spec_path": "../outside.yaml"},
+        json={"spec_path": "../outside.yaml"},
     )
     assert r_trav.status_code == 400
 
@@ -554,7 +525,6 @@ def test_guided_run_error_handling(tmp_path: Path) -> None:
     r_form = client.post(
         "/api/guided/run",
         data={
-            "csrf_token": valid_token,
             "spec_path": "openapi.yaml",
         },
         headers={"accept": "text/html"},

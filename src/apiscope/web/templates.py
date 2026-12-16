@@ -7,8 +7,6 @@ Project Intelligence, Test Planning & Review, Execution Previews, and Trust Repo
 
 from __future__ import annotations
 
-import json
-
 from jinja2 import DictLoader, Environment, select_autoescape
 
 _BASE_TEMPLATE = """<!DOCTYPE html>
@@ -16,6 +14,9 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  {% if csrf_token %}
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  {% endif %}
   <title>{% block title %}ApiScope Dashboard{% endblock %}</title>
   <style>
     :root {
@@ -344,6 +345,10 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
       <span class="status-pill status-pill-safe">
         <span class="status-dot"></span> OFFLINE / READ-ONLY
       </span>
+      <form method="POST" action="/logout" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-outline btn-sm">Log out</button>
+      </form>
     </div>
   </nav>
   <main class="container">
@@ -353,6 +358,27 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
   <footer>
     ApiScope &bull; Automated API Testing, Health Monitoring &amp; Trust Diagnostics
   </footer>
+  <script>
+    async function apiscopeFetch(url, options = {}) {
+      const method = String(options.method || "GET").toUpperCase();
+      const requestOptions = { ...options, method };
+      if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+        const destination = new URL(url, window.location.href);
+        if (destination.origin !== window.location.origin) {
+          throw new Error("ApiScope blocks cross-origin unsafe requests.");
+        }
+        const tokenElement = document.querySelector('meta[name="csrf-token"]');
+        const token = tokenElement && tokenElement.content;
+        if (!token) {
+          throw new Error("ApiScope CSRF token is missing; request was not sent.");
+        }
+        const headers = new Headers(options.headers || {});
+        headers.set("X-CSRF-Token", token);
+        requestOptions.headers = headers;
+      }
+      return fetch(url, requestOptions);
+    }
+  </script>
 </body>
 </html>
 """
@@ -1229,7 +1255,7 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
 
 {% if trends and trends.points %}
 <script type="application/json" id="trends-data">
-{{ trends_json|safe }}
+{{ trends.to_dict()|tojson }}
 </script>
 <script>
 document.addEventListener("DOMContentLoaded", function() {
@@ -1318,7 +1344,7 @@ function submitRun() {
   statusMsg.style.color = "var(--text-muted)";
   statusMsg.textContent = "Executing suite...";
 
-  fetch('/api/runs', {
+  apiscopeFetch('/api/runs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1797,5 +1823,4 @@ def create_jinja_environment() -> Environment:
         loader=loader,
         autoescape=select_autoescape(["html", "xml"]),
     )
-    env.filters["tojson"] = lambda v, indent=None: json.dumps(v, indent=indent)
     return env

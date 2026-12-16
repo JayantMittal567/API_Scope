@@ -1,3 +1,15 @@
+## 2026-12-16 — Phase 2B-2C CSRF Token Flake Correction
+- Updated `test_stale_stockpile_artifacts_are_ignored_without_stockpile_spec` to inspect visible planning HTML text via `html.parser`, excluding dynamic meta attributes and script/style content.
+- Preserved stale-artifact guarantees by asserting the stale plan ID/title, scenario ID/name, operation ID, and counts `205`/`60` are absent while the no-plan state remains visible.
+- Repeated the affected test 30 times: 30/30 passed; artifact-gating file: 5 passed; no production/security code changed.
+- Verification via `.venv`: Ruff passed; format check passed (213 files); full suite passed (900 passed, 0 warnings). Phase 2B-2C awaits GPT and AGY verification.
+
+## 2026-12-16 — Phase 2B-2C Dashboard CSRF Integration
+- Added `render_authenticated()` using only validated `request.state.session_hash`; covered all authenticated pages and the run-not-found 404, with public login isolated.
+- Inventory: login POST, logout POST, guided POST, conditional planning approval POST, and JS-only GET-default trigger form; one `/api/runs` POST now uses `apiscopeFetch()`, with no XHR or other fetch calls.
+- Added shared session token meta/logout form, same-origin unsafe fetch protection, removed unused legacy helpers, enabled Jinja HTML-safe `tojson`, and verified no-store behavior.
+- Verification via `.venv`: Ruff passed, format passed (213 files), full suite passed (900 passed, 0 warnings); Phase 2B-3 remains pending and this phase awaits GPT/AGY review.
+
 ## 2026-12-16 — Phase 2B-2B Targeted GPT Review Corrections
 - `CsrfAuthMiddleware` now treats only `POST /login` as a login submission; every other unsafe `/login` method uses authenticated session-bound CSRF, while POST login behavior is unchanged.
 - Multipart form inspection retains and closes its temporary Starlette `Request` in `finally`; body size limits and parsing semantics remain unchanged.

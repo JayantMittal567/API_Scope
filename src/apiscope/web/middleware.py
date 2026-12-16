@@ -96,6 +96,7 @@ class CsrfAuthMiddleware:
                 await self._unauthenticated(scope, receive, secured_send, path, method)
                 return
             session_id_hash = token_hash(session)
+            scope.setdefault("state", {})["session_hash"] = session_id_hash
 
         if method not in SAFE_METHODS:
             valid_origin = _validate_request_origin(scope)

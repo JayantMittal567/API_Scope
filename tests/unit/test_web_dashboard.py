@@ -360,8 +360,10 @@ def test_dashboard_escapes_xss_in_test_names_and_errors_and_masks_secrets(
     xss_err = "&lt;script&gt;alert(&#39;xss-error&#39;)&lt;/script&gt;"
     xss_err_raw = "&lt;script&gt;alert('xss-error')&lt;/script&gt;"
     assert xss_err in resp_detail.text or xss_err_raw in resp_detail.text
-    assert "<script>" not in resp_detail.text
-    assert "<img src=x" not in resp_detail.text
+    assert "<script>alert('xss-test-name')</script>" not in resp_detail.text
+    assert "<script>alert('xss-error')</script>" not in resp_detail.text
+    assert "<script>alert('xss-var')</script>" not in resp_detail.text
+    assert "<img src=x onerror=alert('xss-mod')>" not in resp_detail.text
 
 
 def test_dashboard_health_page_and_api_empty_and_all_modules(

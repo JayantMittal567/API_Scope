@@ -1,5 +1,24 @@
 # HANDOFF.md
 
+## Current — Phase 2B-2C Dashboard Template and JavaScript CSRF Integration
+
+- **State:** `REVIEW_GPT`; audit owner `REVIEW_GPT`. Implementation is complete and awaits GPT review followed by AGY's independent read-only audit. Phase 2B-2C is not approved.
+- **Final flaky-test correction:** in `tests/unit/test_web_artifact_gating.py::test_stale_stockpile_artifacts_are_ignored_without_stockpile_spec`, the `205 not in planning` check now parses visible HTML text with standard-library `HTMLParser`, excluding dynamic meta attributes and script/style content. It still checks absence of stale plan ID/title, scenario ID/name, `listExpenses`, and stale counts 205/60, and retains the visible no-plan assertion.
+- **Correction verification:** affected test repeated in 30 independent pytest runs: 30/30 passed. Full `tests/unit/test_web_artifact_gating.py`: 5 passed. Repository Ruff check passed; format check passed (213 files); full suite passed (900 passed, 0 warnings).
+- **Correction files:** `tests/unit/test_web_artifact_gating.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. No production authentication, CSRF, or middleware code changed in this correction.
+- **Preflight:** branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `7fdaca949e1a4cc1aa544723a81c0d516d4b27b1`; initial worktree was clean. Earlier Phase 2B work was present.
+- **Central rendering:** `render_authenticated(request, template_name, context, status_code=200)` reads only `request.state.session_hash`, creates a fresh context copy, and adds a `generate_session_csrf_token()` token. All authenticated dashboard pages use it, including `/runs/{run_id}` 404 and `/health` empty-state paths. `GET /login` stays standalone and has only its signed login form token.
+- **Trusted state integration:** preflight found the ASGI middleware validated the session but did not populate request state. After successful session validation it now places that trusted session hash in `scope["state"]`; the hash comes from the already validated session cookie. Authentication and CSRF ordering remain unchanged. This is the only middleware change.
+- **Actual template inventory:** public login form `POST /login` retains login CSRF; shared navigation now has `POST /logout` with a session token; guided form is `POST /api/guided/run` with a session token; planning approval is conditional `POST /api/planning/approve` with a session token; runs trigger form has no method/action and a `type=button` control, so it remains a JS action and has no form-submission token. No GET form was given a token.
+- **JavaScript request inventory:** exactly one dashboard request call existed, the state-changing `POST /api/runs`; it now calls shared `apiscopeFetch()`. No `XMLHttpRequest`, safe fetch call, or direct unsafe fetch bypass exists. The helper normalizes methods, preserves options/headers/body/credentials, adds the token only to same-origin unsafe requests, rejects missing tokens or cross-origin unsafe destinations before fetch, leaves safe requests unmodified, and has no retry behavior. FormData is passed through without a manual Content-Type.
+- **Legacy CSRF evidence:** `generate_csrf_token()` and `verify_csrf_token()` implementations, their obsolete unit test, and stale test callers were removed/migrated. Repository search finds no legacy helper names or `apiscope-web-dashboard-csrf-secret`. Current `csrf_secret` app config remains because it resolves the active Phase 2B-2A signing key; login helpers and `validate_artifact_filename()` remain.
+- **JSON/cache:** the custom plain `json.dumps` `tojson` override and unsafe `trends_json|safe` path were removed in favor of Jinja's HTML-safe built-in filter. Tests round-trip `</script>`, `<script>`, ampersands, quotes, backslashes and Unicode. Existing middleware supplies `Cache-Control: no-store`; tests cover every required authenticated route (including the run-not-found page) and `/login`.
+- **Tests:** added `tests/integration/test_web_csrf_templates.py` (6 tests for rendered token binding/isolation, login isolation, form tokens and submission, JS runtime behavior, token leakage, and safe JSON); updated existing XSS assertions to distinguish trusted shared script markup from unescaped malicious values; migrated old CSRF unit callers. Focused set passed: 9 passed. Full suite passed: 900 passed, 0 warnings.
+- **Verification via `.venv`:** `ruff check .` passed; `ruff format --check .` passed (213 files); `pytest tests -q` passed (900 passed). `git -c core.whitespace=cr-at-eol diff --check` passed; ordinary `git diff --check` flags CRLF on added lines in the existing CRLF template file.
+- **Exact changed files:** `src/apiscope/web/app.py`, `src/apiscope/web/middleware.py`, `src/apiscope/web/security.py`, `src/apiscope/web/templates.py`, `tests/integration/test_web_csrf_templates.py`, `tests/unit/test_web_dashboard.py`, `tests/unit/test_web_professional_dashboard.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- **Completion boundary:** dashboard CSRF template/JavaScript integration only. Phase 2B-3 mutation safety remains pending. Phase 2C persistence and Phase 2D asynchronous jobs are not implemented. No dependencies added; `.env.example` and other existing Phase 2B functionality are preserved.
+- **Git:** no staging, commit, push, reset, clean, or stash operations performed.
+
 ## Phase 2B-2B Targeted GPT Review Corrections — 2026-12-16
 
 - **State:** `REVIEW_GPT` — these corrections are complete; Phase 2B-2B remains unapproved pending GPT and AGY reviews.
@@ -10,7 +29,7 @@
 - **Files changed for this correction pass:** `src/apiscope/web/middleware.py`, `tests/integration/test_web_csrf_middleware.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Existing `.env.example` modification and all prior Phase 2B work are preserved.
 - **Git:** no staging, commit, push, reset, clean, or stash operations performed. Phase 2B-2C and 2B-3 remain deferred.
 
-## Current — Phase 2B-2B Centralized ASGI CSRF Middleware
+## Previous — Phase 2B-2B Centralized ASGI CSRF Middleware
 
 - **State:** `REVIEW_GPT` — implementation complete and awaiting GPT source review; not approved. After review, AGY performs the independent audit.
 - **Implemented files:** `src/apiscope/web/app.py`, `src/apiscope/web/security.py`, new `src/apiscope/web/middleware.py`, `tests/conftest.py`, `tests/integration/test_web_auth.py`, `tests/integration/test_web_csrf_middleware.py`, `tests/unit/test_web_csrf_unit.py`, and `tests/unit/test_web_professional_dashboard.py`. Existing Phase 2A/2B-1/2B-2A changes are preserved.

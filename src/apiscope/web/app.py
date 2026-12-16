@@ -84,8 +84,8 @@ from apiscope.web.data_loader import (
 )
 from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
-    generate_csrf_token,
     generate_login_csrf_tokens,
+    generate_session_csrf_token,
     resolve_csrf_secret,
     sanitize_display_context,
     validate_artifact_filename,
@@ -276,6 +276,23 @@ def create_web_app(
     runner = run_service or RunService(config=app_config)
     jinja_env = create_jinja_environment()
 
+    def render_authenticated(
+        request: Request,
+        template_name: str,
+        context: dict[str, Any],
+        *,
+        status_code: int = status.HTTP_200_OK,
+    ) -> HTMLResponse:
+        session_hash = getattr(request.state, "session_hash", None)
+        if not isinstance(session_hash, str):
+            raise RuntimeError("Authenticated session hash is unavailable")
+        render_context = {
+            **context,
+            "csrf_token": generate_session_csrf_token(csrf_secret, session_hash),
+        }
+        rendered = jinja_env.get_template(template_name).render(**render_context)
+        return HTMLResponse(content=rendered, status_code=status_code)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         """Initialize the configured SQLite database before serving requests."""
@@ -410,7 +427,7 @@ def create_web_app(
     # -------------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
-    def overview_page() -> HTMLResponse:
+    def overview_page(request: Request) -> HTMLResponse:
         """Render the landing overview dashboard with operation metrics and recent runs."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -425,17 +442,14 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        csrf_token = generate_csrf_token(csrf_secret)
-        template = jinja_env.get_template("overview.html")
-        rendered = template.render(
-            data=overview_data,
-            csrf_token=csrf_token,
-            active_tab="overview",
+        return render_authenticated(
+            request,
+            "overview.html",
+            {"data": overview_data, "active_tab": "overview"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/guided", response_class=HTMLResponse)
-    def guided_page() -> HTMLResponse:
+    def guided_page(request: Request) -> HTMLResponse:
         """Render the 11-stage guided workflow visualizer and configuration panel."""
         guided_data = get_guided_data(
             cfg_base_dir=cfg.base_dir,
@@ -444,14 +458,11 @@ def create_web_app(
             target_origin=cfg.target_origin,
             environment_name=cfg.environment_name,
         )
-        csrf_token = generate_csrf_token(csrf_secret)
-        template = jinja_env.get_template("guided.html")
-        rendered = template.render(
-            data=guided_data,
-            csrf_token=csrf_token,
-            active_tab="guided",
+        return render_authenticated(
+            request,
+            "guided.html",
+            {"data": guided_data, "active_tab": "guided"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.post("/api/guided/run")
     async def run_guided_api(request: Request) -> Response:
@@ -560,36 +571,32 @@ def create_web_app(
         )
 
     @app.get("/intelligence", response_class=HTMLResponse)
-    def intelligence_page() -> HTMLResponse:
+    def intelligence_page(request: Request) -> HTMLResponse:
         """Render discovered project modules, domain entities, and endpoint inventory."""
         intel_data = get_intelligence_data(
             cfg_base_dir=cfg.base_dir,
             cfg_output_dir=cfg.output_dir,
             cfg_spec_path=cfg.spec_path,
         )
-        template = jinja_env.get_template("intelligence.html")
-        rendered = template.render(
-            data=intel_data,
-            active_tab="intelligence",
+        return render_authenticated(
+            request,
+            "intelligence.html",
+            {"data": intel_data, "active_tab": "intelligence"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/planning", response_class=HTMLResponse)
-    def planning_page() -> HTMLResponse:
+    def planning_page(request: Request) -> HTMLResponse:
         """Render planned test scenarios, oracle provenance, and human review status."""
         plan_data = get_planning_data(
             cfg_base_dir=cfg.base_dir,
             cfg_output_dir=cfg.output_dir,
             cfg_spec_path=cfg.spec_path,
         )
-        csrf_token = generate_csrf_token(csrf_secret)
-        template = jinja_env.get_template("planning.html")
-        rendered = template.render(
-            data=plan_data,
-            csrf_token=csrf_token,
-            active_tab="planning",
+        return render_authenticated(
+            request,
+            "planning.html",
+            {"data": plan_data, "active_tab": "planning"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.post("/api/planning/approve")
     async def approve_planning_api(request: Request) -> Response:
@@ -609,7 +616,7 @@ def create_web_app(
         )
 
     @app.get("/execution", response_class=HTMLResponse)
-    def execution_page(run_id: str | None = None) -> HTMLResponse:
+    def execution_page(request: Request, run_id: str | None = None) -> HTMLResponse:
         """Render execution preview, read-only vs mutating status, and test case results."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -623,15 +630,14 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        template = jinja_env.get_template("execution.html")
-        rendered = template.render(
-            data=exec_data,
-            active_tab="execution",
+        return render_authenticated(
+            request,
+            "execution.html",
+            {"data": exec_data, "active_tab": "execution"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/trust", response_class=HTMLResponse)
-    def trust_page() -> HTMLResponse:
+    def trust_page(request: Request) -> HTMLResponse:
         """Render 11 defensible diagnostic categories, verified observations, and gaps."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -645,12 +651,11 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        template = jinja_env.get_template("trust.html")
-        rendered = template.render(
-            data=trust_data,
-            active_tab="trust",
+        return render_authenticated(
+            request,
+            "trust.html",
+            {"data": trust_data, "active_tab": "trust"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/artifacts/{filename:path}")
     def get_artifact_file(filename: str) -> Response:
@@ -694,7 +699,7 @@ def create_web_app(
         return Response(content=content, media_type=media_type, headers=headers)
 
     @app.get("/runs", response_class=HTMLResponse)
-    def runs_page(module: str | None = None) -> HTMLResponse:
+    def runs_page(request: Request, module: str | None = None) -> HTMLResponse:
         """Render the test execution runs history and trends overview page."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -703,19 +708,20 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        template = jinja_env.get_template("runs.html")
-        rendered = template.render(
-            runs=runs,
-            total_runs=len(runs),
-            latest_run=runs[0] if runs else None,
-            trends=trends,
-            trends_json=json.dumps(trends.to_dict()) if trends else "{}",
-            active_tab="runs",
+        return render_authenticated(
+            request,
+            "runs.html",
+            {
+                "runs": runs,
+                "total_runs": len(runs),
+                "latest_run": runs[0] if runs else None,
+                "trends": trends,
+                "active_tab": "runs",
+            },
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
-    def run_detail_page(run_id: str) -> HTMLResponse:
+    def run_detail_page(request: Request, run_id: str) -> HTMLResponse:
         """Render detailed execution breakdown and diagnostics for a specific run."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -724,23 +730,23 @@ def create_web_app(
             db_mgr.close()
 
         if run_result is None:
-            err_tpl = jinja_env.get_template("error.html")
-            err_content = err_tpl.render(
-                status_code=404,
-                error_title="Run Not Found",
-                error_message=f"Run ID '{run_id}' not found in database.",
-                active_tab="runs",
-            )
-            return HTMLResponse(
-                content=err_content, status_code=status.HTTP_404_NOT_FOUND
+            return render_authenticated(
+                request,
+                "error.html",
+                {
+                    "status_code": 404,
+                    "error_title": "Run Not Found",
+                    "error_message": f"Run ID '{run_id}' not found in database.",
+                    "active_tab": "runs",
+                },
+                status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        template = jinja_env.get_template("run_detail.html")
-        rendered = template.render(
-            run=run_result,
-            active_tab="runs",
+        return render_authenticated(
+            request,
+            "run_detail.html",
+            {"run": run_result, "active_tab": "runs"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/runs/{run_id}/download")
     def download_report(
@@ -789,6 +795,7 @@ def create_web_app(
 
     @app.get("/health", response_class=HTMLResponse)
     def health_page(
+        request: Request,
         module: str | None = None,
         run_id: str | None = None,
     ) -> HTMLResponse:
@@ -800,9 +807,9 @@ def create_web_app(
             db_mgr.close()
 
         if run_result is None:
-            template = jinja_env.get_template("health.html")
-            rendered = template.render(reports=[], active_tab="health")
-            return HTMLResponse(content=rendered)
+            return render_authenticated(
+                request, "health.html", {"reports": [], "active_tab": "health"}
+            )
 
         openapi_spec: OpenAPISpec | None = None
         if cfg.spec_path is not None and cfg.spec_path.exists():
@@ -897,15 +904,14 @@ def create_web_app(
                 silent_signals=silent_signals,
             )
 
-        template = jinja_env.get_template("health.html")
-        rendered = template.render(
-            reports=reports,
-            active_tab="health",
+        return render_authenticated(
+            request,
+            "health.html",
+            {"reports": reports, "active_tab": "health"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/zombies", response_class=HTMLResponse)
-    def zombies_page() -> HTMLResponse:
+    def zombies_page(request: Request) -> HTMLResponse:
         """Render zombie endpoints breakdown (M9) and silent failure signals (M10)."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -958,13 +964,15 @@ def create_web_app(
             except Exception:
                 silent_report = None
 
-        template = jinja_env.get_template("zombies.html")
-        rendered = template.render(
-            zombie_report=zombie_report,
-            silent_report=silent_report,
-            active_tab="zombies",
+        return render_authenticated(
+            request,
+            "zombies.html",
+            {
+                "zombie_report": zombie_report,
+                "silent_report": silent_report,
+                "active_tab": "zombies",
+            },
         )
-        return HTMLResponse(content=rendered)
 
     # -------------------------------------------------------------------------
     # REST API Endpoints
