@@ -11,14 +11,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
-from fastapi.testclient import TestClient
-
 from apiscope.core.models import HttpResponse
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import RunRepository
 from apiscope.web.app import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 
 def _make_case(

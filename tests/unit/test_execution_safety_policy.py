@@ -26,7 +26,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
 from apiscope.cli.main import app as cli_app
@@ -53,6 +52,7 @@ from apiscope.definitions.models import (
     TestRequestDefinition,
 )
 from apiscope.web.app import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 runner = CliRunner()
 

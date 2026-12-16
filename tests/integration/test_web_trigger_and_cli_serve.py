@@ -9,13 +9,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from apiscope.cli.main import app as cli_app
 from apiscope.core.models import HttpResponse
 from apiscope.core.run_service import RunService
 from apiscope.web import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 runner = CliRunner()
 

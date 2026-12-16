@@ -10,9 +10,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 from apiscope.web.app import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 _GENERIC_PLAN = {
     "plan_id": "PLAN-GENERIC-1",

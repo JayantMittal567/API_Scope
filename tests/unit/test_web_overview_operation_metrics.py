@@ -15,13 +15,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi.testclient import TestClient
-
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import RunRepository
 from apiscope.web.app import DashboardConfig, create_web_app
 from apiscope.web.data_loader import get_overview_data
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 _SPEC = """
 openapi: 3.0.0

@@ -22,7 +22,7 @@ from apiscope.reports.models import TrendPoint, TrendSummary
 MAX_HISTORY_LIMIT: int = 500
 
 REQUIRED_TABLES: frozenset[str] = frozenset(
-    {"runs", "case_results", "assertion_results"}
+    {"runs", "case_results", "assertion_results", "web_sessions"}
 )
 
 
@@ -147,6 +147,38 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         "ON assertion_results (case_result_id);"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs (started_at);")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS web_sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+    )
+
+
+class SessionRepository:
+    """Persist hashed dashboard session tokens in the application database."""
+
+    def __init__(self, db_manager: DatabaseManager) -> None:
+        self.db_manager = db_manager
+
+    def create(self, token_hash: str, created_at: str, expires_at: str) -> None:
+        with self.db_manager.connection() as conn:
+            conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?", (created_at,)
+            )
+            conn.execute(
+                "INSERT INTO web_sessions(token_hash, created_at, expires_at) VALUES (?, ?, ?)",
+                (token_hash, created_at, expires_at),
+            )
+
+    def valid(self, token_hash: str, now: str) -> bool:
+        with self.db_manager.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM web_sessions WHERE token_hash=? AND expires_at>?",
+                (token_hash, now),
+            ).fetchone()
+            return row is not None
+
+    def revoke(self, token_hash: str) -> None:
+        with self.db_manager.connection() as conn:
+            conn.execute("DELETE FROM web_sessions WHERE token_hash=?", (token_hash,))
 
 
 def initialize_database(db_path: str | Path) -> None:

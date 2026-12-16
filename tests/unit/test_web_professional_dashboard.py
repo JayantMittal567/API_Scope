@@ -15,13 +15,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as RawTestClient
 
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import RunRepository
 from apiscope.web.app import DashboardConfig, create_web_app
 from apiscope.web.security import generate_csrf_token, verify_csrf_token
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 
 def _seed_sample_run(
@@ -263,8 +264,9 @@ def test_test_planning_page_and_approval_flow(tmp_path: Path) -> None:
     assert "Planned Scenarios" in resp_view.text
 
     # 2. Reject unauthenticated approval
-    resp_unauth = client.post("/api/planning/approve", json={})
-    assert resp_unauth.status_code == 403
+    with RawTestClient(app) as unauthenticated_client:
+        resp_unauth = unauthenticated_client.post("/api/planning/approve", json={})
+    assert resp_unauth.status_code == 401
 
     # 3. Approve with valid CSRF token
     valid_token = generate_csrf_token(secret)
