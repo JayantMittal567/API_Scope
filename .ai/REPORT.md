@@ -1,3 +1,9 @@
+## 2026-12-16 — Phase 2B-3 Stage B Web Mutation Authorization
+- Added FastAPI-independent `authorize_execution_policy`; web authorization is read-only by default, requires server opt-in plus isolated-environment confirmation for ordinary mutations, and denies production aliases/metadata.
+- Added strict request flags/extra-field rejection, loaded YAML `is_production` metadata (default false for legacy YAML), explicit `safety_policy` propagation, and `serve --allow-mutation` (default off); destructive/unknown requests stay blocked and guided remains preview-only.
+- Focused authorization/web/CLI/safety/SSRF/redirect checks: 114 passed. Full suite: 935 passed, 0 warnings; Ruff check passed; Ruff format check passed (215 files).
+- Files: README, safety.py, environment.py, web/app.py, cli/main.py, test_web_trigger_and_cli_serve.py, test_web_professional_dashboard.py, new test_web_mutation_safety.py, new test_mutation_authorization.py, HANDOFF.md. Stage B awaits GPT/AGY review.
+
 ## 2026-12-16 — Phase 2B-3 Stage A Policy Permission Decoupling
 - `ExecutionSafetyPolicy.allow_destructive` now accepts `None` for legacy inference or explicit `True`/`False`; destructive evaluation depends only on that resolved permission.
 - Ordinary MUTATING permission remains independent; UNKNOWN and production mutations remain blocked, and classification/overrides are unchanged.

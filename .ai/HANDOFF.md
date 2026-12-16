@@ -1,5 +1,15 @@
 # HANDOFF.md
 
+## Current — Phase 2B-3 Stage B Web Mutation Authorization
+
+- **Implementation:** Added FastAPI-independent `authorize_execution_policy`. Web requests default to read-only; ordinary mutation permission requires the `serve --allow-mutation` server opt-in, a strict boolean request flag, and isolated-environment confirmation. `prod`, `production`, `live`, and YAML `is_production: true` environments reject requested mutations. Web policies always set destructive permission false; unknown methods and risky GET endpoints remain blocked.
+- **Environment compatibility:** `Environment.is_production` defaults to false, preserving existing YAML configurations. `load_environment()` validates the optional YAML boolean and propagates it into the environment used by `/api/runs` before authorization.
+- **Route containment:** `/api/runs` rejects extra fields and non-boolean flags, authorizes before execution, and passes only the explicit `safety_policy` to `RunService.run_collection()` (never the legacy `allow_mutation` argument). `/api/guided/run` applies the shared authorization rules, rejects unexpected/malformed fields, and remains forced to `execute=False, preview_only=True`. The server permission ceiling is enforced even for an injected permissive RunService. Existing CSRF, target access, redirect, cross-origin credential stripping, and path protections remain in place.
+- **CLI and tests:** `serve --allow-mutation` is explicit and defaults off; no environment variable controls this permission. Added authorization truth-table, YAML metadata, request validation, injected-service, zero-outbound, destructive-blocking, guided-preview, and CLI default/opt-in tests. Existing SSRF/redirect regression tests were included in focused verification.
+- **Verification:** Focused authorization/web/CLI/safety/SSRF/redirect checks: 114 passed in 22.52s. Required Ruff check passed; format check passed (215 files); final full `pytest tests -q` passed (935 passed, no warning summary) in 121.82s. `git -c core.whitespace=cr-at-eol diff --check` exited 0; Git printed line-ending notices for the two Markdown notes. Phase 2B-3 Stage B awaits GPT and AGY review; do not proceed to later phases.
+- **Review bundle:** `%TEMP%\apiscope-phase2b3-stageb-review.zip` contains changed files, untracked files, baseline diff, Git state, verification outputs, summary, and limitations.
+- **Git:** Branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `2354dedd76b6d856c493651698c33d8de101d990`. No staging, commit, push, reset, clean, or stash operations performed.
+
 ## Current — Phase 2B-2C Dashboard Template and JavaScript CSRF Integration
 
 - **Phase 2B-3 Stage A:** `ExecutionSafetyPolicy` now accepts `allow_destructive: bool | None`; `None` preserves legacy inference, explicit false independently blocks destructive operations. Evaluation checks destructive permission only for DESTRUCTIVE risk. MUTATING still checks only mutation permission; UNKNOWN and production fencing remain unchanged.

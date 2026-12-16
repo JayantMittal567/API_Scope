@@ -1448,6 +1448,13 @@ def serve(
             help="Optional baseline p95 latency in ms",
         ),
     ] = None,
+    allow_mutation: Annotated[
+        bool,
+        typer.Option(
+            "--allow-mutation/--no-allow-mutation",
+            help="Allow the dashboard to request ordinary mutations (requires request confirmation)",
+        ),
+    ] = False,
     check_only: Annotated[
         bool,
         typer.Option(
@@ -1499,6 +1506,7 @@ def serve(
             app_log_path=safe_app_log,
             health_probe_path=safe_health_file,
             baseline_p95_ms=baseline_p95,
+            allow_mutation=allow_mutation,
         )
 
         web_app = create_web_app(

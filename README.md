@@ -86,6 +86,11 @@ apiscope serve --host 127.0.0.1 --port 8000 --db .apiscope/history.db
 ```
 The dashboard provides visual trend charts, guided workflow inspection, run drill-downs, and module health matrices with CSRF protection and exact-origin restrictions.
 
+Dashboard execution is read-only by default. Enabling ordinary mutations requires
+starting the server with `--allow-mutation` and confirming an isolated environment
+in the request. Production environments remain blocked, and destructive or unknown
+operations stay blocked through the dashboard. Guided runs remain preview-only.
+
 ### 4.3 Independent Defect-Detection Benchmark (Task 28 Reproduction)
 
 Reproduce the independent 32-case defect-detection accuracy evaluation:

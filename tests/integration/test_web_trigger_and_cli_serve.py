@@ -6,6 +6,7 @@ Covers: FR-18, FR-24, FR-25, FR-26, FR-27, FR-48, NFR-02, NFR-04.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -29,7 +30,7 @@ def test_post_api_runs_triggers_suite_and_persists_to_sqlite(
     verify 201 Created response, and confirm run persistence via GET /runs/{run_id}.
     """
     db_file = tmp_path / "trigger_test.db"
-    cfg = DashboardConfig(db_path=db_file)
+    cfg = DashboardConfig(db_path=db_file, allow_mutation=True)
 
     mock_executor = MagicMock()
     mock_executor.execute.side_effect = [
@@ -63,6 +64,7 @@ def test_post_api_runs_triggers_suite_and_persists_to_sqlite(
         json={
             "suite_path": "examples/m4_chaining_suite.yaml",
             "allow_mutation": True,
+            "confirm_isolated_env": True,
         },
     )
     assert resp.status_code == 201
@@ -176,7 +178,6 @@ def test_cli_serve_check_only_validates_config_and_returns_0_or_3() -> None:
     assert result_zero_port.exit_code == 3
     zero_err = result_zero_port.stderr or result_zero_port.stdout
     assert "Port must be between 1 and 65535" in zero_err
-
     # 4. Nonexistent OpenAPI spec
     result_missing_spec = runner.invoke(
         cli_app,
@@ -212,6 +213,29 @@ def test_cli_serve_check_only_validates_config_and_returns_0_or_3() -> None:
     assert result_missing_health.exit_code == 3
     h_err = result_missing_health.stderr or result_missing_health.stdout
     assert "not found" in h_err or "does not exist" in h_err
+
+
+def test_cli_serve_mutation_opt_in_defaults_off_and_is_explicit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import importlib
+
+    cli_main = importlib.import_module("apiscope.cli.main")
+    observed: list[bool] = []
+
+    def capture_config(config, **kwargs):
+        assert "app_config" in kwargs
+        observed.append(config.allow_mutation)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(cli_main, "create_web_app", capture_config)
+    common = ["serve", "--check-only", "--db", str(tmp_path / "history.db")]
+    default_result = runner.invoke(cli_app, common)
+    opt_in_result = runner.invoke(cli_app, [*common, "--allow-mutation"])
+
+    assert default_result.exit_code == 0, default_result.output
+    assert opt_in_result.exit_code == 0, opt_in_result.output
+    assert observed == [False, True]
 
 
 def test_cli_serve_uses_environment_and_explicit_cli_precedence(

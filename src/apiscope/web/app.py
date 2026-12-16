@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 from fastapi import FastAPI, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from apiscope.analysis.health_models import ModuleHealthReport
 from apiscope.analysis.health_service import HealthService
@@ -41,11 +41,13 @@ from apiscope.core.exceptions import (
     ApiScopeError,
     ConfigurationError,
     DefinitionError,
+    ExecutionSafetyError,
     PathTraversalError,
 )
 from apiscope.core.logging_config import get_logger, redact_sensitive_text
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
+from apiscope.core.safety import authorize_execution_policy
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
     RunRepository,
@@ -139,7 +141,10 @@ class TriggerRunRequest(BaseModel):
     module: str | None = None
     tags: list[str] | None = None
     data_file: str | None = None
-    allow_mutation: bool = False
+    allow_mutation: StrictBool = False
+    confirm_isolated_env: StrictBool = False
+
+    model_config = ConfigDict(extra="forbid")
 
     __test__ = False
 
@@ -481,6 +486,44 @@ def create_web_app(
             parsed = urllib.parse.parse_qs(raw_body)
             body = {k: v[0] if v else "" for k, v in parsed.items()}
 
+        allowed_fields = {
+            "spec_path",
+            "repo_path",
+            "target_origin",
+            "environment_name",
+            "allow_mutation",
+            "confirm_isolated_env",
+            # URL-encoded dashboard forms include their middleware-verified token.
+            "csrf_token",
+        }
+        if not isinstance(body, dict) or body.keys() - allowed_fields:
+            return JSONResponse(status_code=422, content={"error": "Invalid request"})
+        if any(
+            field in body and not isinstance(body[field], str)
+            for field in (
+                "spec_path",
+                "repo_path",
+                "target_origin",
+                "environment_name",
+                "csrf_token",
+            )
+        ):
+            return JSONResponse(status_code=422, content={"error": "Invalid request"})
+
+        def parse_checkbox(field: str) -> bool:
+            value = body.get(field, False)
+            if type(value) is bool:
+                return value
+            if value in ("true", "false"):
+                return value == "true"
+            raise ValueError(f"Invalid {field}")
+
+        try:
+            allow_mutation = parse_checkbox("allow_mutation")
+            confirm_isolated_env = parse_checkbox("confirm_isolated_env")
+        except ValueError:
+            return JSONResponse(status_code=422, content={"error": "Invalid request"})
+
         # Extract and validate parameters after centralized authentication/CSRF checks.
         spec_path = body.get("spec_path") or (
             str(cfg.spec_path) if cfg.spec_path else None
@@ -519,20 +562,18 @@ def create_web_app(
             body.get("environment_name") or cfg.environment_name or "test"
         )
 
-        allow_mutation = bool(
-            body.get("allow_mutation") in (True, "true", "True", "1", "on")
-        )
-        confirm_isolated_env = bool(
-            body.get("confirm_isolated_env") in (True, "true", "True", "1", "on")
-        )
-
-        # 3. Execution Safety Policy Gate
-        if allow_mutation and not confirm_isolated_env:
+        try:
+            execution_policy = authorize_execution_policy(
+                server_allow_mutation=cfg.allow_mutation,
+                request_allow_mutation=allow_mutation,
+                confirm_isolated_env=confirm_isolated_env,
+                environment_name=environment_name,
+                environment_is_production=False,
+            )
+        except ExecutionSafetyError:
             return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "error": "Mutating operations strictly require confirmed isolated environment (--confirm-isolated-env)"
-                },
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "Mutation not authorized"},
             )
 
         options = GuidedWorkflowOptions(
@@ -543,7 +584,7 @@ def create_web_app(
             environment_name=environment_name,
             is_isolated_env=confirm_isolated_env,
             confirm_isolated_env=confirm_isolated_env,
-            allow_mutation=allow_mutation,
+            allow_mutation=execution_policy.allow_mutations,
             execute=False,  # Default to safe offline preview
             preview_only=True,
         )
@@ -1008,10 +1049,22 @@ def create_web_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 content={"error": redact_sensitive_text(str(err))},
             )
-        except Exception as err:
+
+        environment_name = environment.name if environment else cfg.environment_name
+        try:
+            execution_policy = authorize_execution_policy(
+                server_allow_mutation=cfg.allow_mutation,
+                request_allow_mutation=payload.allow_mutation,
+                confirm_isolated_env=payload.confirm_isolated_env,
+                environment_name=environment_name,
+                environment_is_production=(
+                    environment.is_production if environment else False
+                ),
+            )
+        except ExecutionSafetyError:
             return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"error": redact_sensitive_text(str(err))},
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "Mutation not authorized"},
             )
 
         # 3. Execute collection
@@ -1023,7 +1076,7 @@ def create_web_app(
                 tags=payload.tags,
                 data_file=payload.data_file,
                 base_dir=cfg.base_dir,
-                allow_mutation=payload.allow_mutation,
+                safety_policy=execution_policy,
             )
         except ApiScopeError as err:
             return JSONResponse(

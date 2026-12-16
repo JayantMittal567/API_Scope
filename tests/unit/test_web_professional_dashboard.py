@@ -203,7 +203,7 @@ def test_guided_analysis_api_mutation_fence(tmp_path: Path) -> None:
     app = create_web_app(cfg)
     client = TestClient(app)
 
-    # Allow mutation=True but confirm_isolated_env=False -> 400 Bad Request
+    # Mutation requests without the server opt-in and confirmation are forbidden.
     resp = client.post(
         "/api/guided/run",
         json={
@@ -212,8 +212,8 @@ def test_guided_analysis_api_mutation_fence(tmp_path: Path) -> None:
             "confirm_isolated_env": False,
         },
     )
-    assert resp.status_code == 400
-    assert "isolated environment" in resp.json()["error"].lower()
+    assert resp.status_code == 403
+    assert "not authorized" in resp.json()["error"].lower()
 
 
 # ---------------------------------------------------------------------------

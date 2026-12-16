@@ -68,6 +68,41 @@ class ExecutionMode(StrEnum):
     PERMIT_ALL = "PERMIT_ALL"
 
 
+def authorize_execution_policy(
+    *,
+    server_allow_mutation: bool,
+    request_allow_mutation: bool,
+    confirm_isolated_env: bool,
+    environment_name: str,
+    environment_is_production: bool,
+) -> ExecutionSafetyPolicy:
+    """Build a web execution policy within a server-controlled permission ceiling."""
+    flags = (
+        server_allow_mutation,
+        request_allow_mutation,
+        confirm_isolated_env,
+        environment_is_production,
+    )
+    if any(type(value) is not bool for value in flags):
+        raise ExecutionSafetyError("Invalid execution authorization request")
+    if not isinstance(environment_name, str) or not environment_name.strip():
+        raise ExecutionSafetyError("Invalid execution environment")
+    if not request_allow_mutation:
+        return ExecutionSafetyPolicy.read_only()
+    if (
+        not server_allow_mutation
+        or not confirm_isolated_env
+        or environment_is_production
+        or environment_name.strip().lower() in PRODUCTION_ENVIRONMENTS
+    ):
+        raise ExecutionSafetyError("Outbound mutations are not authorized")
+    return ExecutionSafetyPolicy(
+        mode=ExecutionMode.PERMIT_MUTATIONS,
+        allow_mutations=True,
+        allow_destructive=False,
+    )
+
+
 @dataclass(frozen=True)
 class PolicyEvaluationResult:
     """Outcome of an execution safety policy evaluation."""
