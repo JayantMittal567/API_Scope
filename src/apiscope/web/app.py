@@ -6,12 +6,17 @@ Task 27: Professional Dashboard, Guided Project Analysis & Evidence-Driven UX.
 
 from __future__ import annotations
 
+import html
 import json
+import os
+import secrets
 import sqlite3
+import sys
 import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +50,7 @@ from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
     RunRepository,
+    SessionRepository,
     check_database_readiness,
     initialize_database,
 )
@@ -60,6 +66,14 @@ from apiscope.generators.openapi_importer import OpenAPISpec, load_openapi_spec
 from apiscope.orchestration.models import GuidedWorkflowOptions
 from apiscope.orchestration.service import GuidedWorkflowService
 from apiscope.reports.report_service import ReportFormat, ReportService
+from apiscope.web.auth import (
+    SESSION_COOKIE,
+    hash_password,
+    is_loopback_host,
+    session_times,
+    token_hash,
+    verify_password,
+)
 from apiscope.web.data_loader import (
     find_artifact_path,
     get_execution_data,
@@ -78,6 +92,18 @@ from apiscope.web.security import (
 from apiscope.web.templates import create_jinja_environment
 
 logger = get_logger("web")
+
+
+def _safe_next(value: str) -> str:
+    """Accept only local absolute paths, rejecting protocol-relative redirects."""
+    if not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return "/"
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return urllib.parse.urlunsplit(
+        ("", "", parsed.path or "/", parsed.query, parsed.fragment)
+    )
 
 
 @dataclass(frozen=True)
@@ -196,6 +222,49 @@ def create_web_app(
         Configured FastAPI application instance.
     """
     cfg = config or DashboardConfig()
+    configured_password = os.getenv("APISCOPE_AUTH_PASSWORD")
+    if configured_password and not configured_password.strip():
+        raise ConfigurationError(
+            "APISCOPE_AUTH_PASSWORD cannot contain only whitespace."
+        )
+    if not configured_password:
+        if app_config is None:
+            raise ConfigurationError(
+                "APISCOPE_AUTH_PASSWORD is required when create_web_app() is called without resolved bind configuration."
+            )
+        bind_host = app_config.host
+        if not is_loopback_host(bind_host):
+            raise ConfigurationError(
+                "APISCOPE_AUTH_PASSWORD (minimum 16 characters) is required for non-loopback binds."
+            )
+        configured_password = secrets.token_urlsafe(24)
+        print(
+            f"ApiScope one-time dashboard password: {configured_password}",
+            file=sys.stderr,
+        )
+    if len(configured_password) < 16:
+        raise ConfigurationError(
+            "APISCOPE_AUTH_PASSWORD must be at least 16 characters."
+        )
+    password_salt, password_digest = hash_password(configured_password)
+    del configured_password
+    ttl_raw = os.getenv("APISCOPE_SESSION_TTL_SECONDS", "28800")
+    try:
+        session_ttl = int(ttl_raw)
+    except ValueError as exc:
+        raise ConfigurationError(
+            "APISCOPE_SESSION_TTL_SECONDS must be an integer from 300 to 86400."
+        ) from exc
+    if not 300 <= session_ttl <= 86400:
+        raise ConfigurationError(
+            "APISCOPE_SESSION_TTL_SECONDS must be an integer from 300 to 86400."
+        )
+    cookie_secure_raw = os.getenv("APISCOPE_COOKIE_SECURE", "false").strip().lower()
+    if cookie_secure_raw not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ConfigurationError(
+            "APISCOPE_COOKIE_SECURE must be one of true, false, 1, 0, yes, or no."
+        )
+    cookie_secure = cookie_secure_raw in {"true", "1", "yes"}
     runner = run_service or RunService(config=app_config)
     jinja_env = create_jinja_environment()
 
@@ -217,6 +286,120 @@ def create_web_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def authenticate(request: Request, call_next: Any) -> Response:
+        path = request.url.path
+        if (path, request.method) in {
+            ("/healthz", "GET"),
+            ("/login", "GET"),
+            ("/login", "POST"),
+        }:
+            return await call_next(request)
+        try:
+            token = request.cookies.get(SESSION_COOKIE, "")
+            db = DatabaseManager(cfg.db_path)
+            try:
+                valid = (
+                    SessionRepository(db).valid(
+                        token_hash(token), datetime.now(UTC).isoformat()
+                    )
+                    if token
+                    else False
+                )
+            finally:
+                db.close()
+        except (sqlite3.Error, OSError):
+            valid = False
+        if not valid:
+            if (
+                path.startswith("/api/")
+                or path.startswith("/artifacts/")
+                or path.endswith("/download")
+                or request.method != "GET"
+            ):
+                return JSONResponse(
+                    status_code=401, content={"error": "Authentication required"}
+                )
+            next_path = urllib.parse.quote(
+                request.url.path
+                + ("?" + request.url.query if request.url.query else ""),
+                safe="/?=&",
+            )
+            return RedirectResponse(f"/login?next={next_path}", status_code=303)
+        return await call_next(request)
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(next: str = "/") -> HTMLResponse:
+        safe_next = _safe_next(next)
+        return HTMLResponse(
+            f'<html><body><h1>ApiScope Login</h1><form method="post" action="/login"><input type="hidden" name="next" value="{html.escape(safe_next, quote=True)}"><label>Password <input type="password" name="password" required></label><button>Sign in</button></form></body></html>'
+        )
+
+    @app.post("/login")
+    async def login(request: Request) -> Response:
+        form = urllib.parse.parse_qs(
+            (await request.body()).decode("utf-8", errors="replace")
+        )
+        password = form.get("password", [""])[0]
+        if not verify_password(password, password_salt, password_digest):
+            return HTMLResponse(
+                "<html><body><p>Invalid username or password.</p><a href='/login'>Try again</a></body></html>",
+                status_code=401,
+            )
+        old = request.cookies.get(SESSION_COOKIE, "")
+        db = DatabaseManager(cfg.db_path)
+        try:
+            sessions = SessionRepository(db)
+            if old:
+                sessions.revoke(token_hash(old))
+            token = secrets.token_urlsafe(32)
+            created, expires = session_times(session_ttl)
+            sessions.create(token_hash(token), created, expires)
+        except (sqlite3.Error, OSError):
+            return JSONResponse(
+                status_code=503, content={"error": "Session storage unavailable"}
+            )
+        finally:
+            db.close()
+        response = RedirectResponse(
+            _safe_next(form.get("next", ["/"])[0]), status_code=303
+        )
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            max_age=session_ttl,
+            secure=cookie_secure,
+        )
+        return response
+
+    @app.post("/logout")
+    def logout(request: Request) -> Response:
+        token = request.cookies.get(SESSION_COOKIE, "")
+        if token:
+            try:
+                db = DatabaseManager(cfg.db_path)
+                try:
+                    SessionRepository(db).revoke(token_hash(token))
+                finally:
+                    db.close()
+            except (sqlite3.Error, OSError):
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"error": "Session storage unavailable"},
+                )
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(
+            SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=cookie_secure,
+        )
+        return response
 
     def _get_db_and_repo() -> tuple[DatabaseManager, RunRepository]:
         db_mgr = DatabaseManager(cfg.db_path)

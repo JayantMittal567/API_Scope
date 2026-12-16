@@ -52,7 +52,7 @@
 | Missing, unreadable, corrupt, or uninitialized | `503` | `{"status": "unavailable", "database": "error"}` |
 
 - The JSON response always has exactly `status` and `database`; it exposes no paths, SQL, stack traces, or credentials.
-- Readiness checks the configured DB file read-only, executes `SELECT 1`, and verifies the `runs`, `case_results`, and `assertion_results` tables.
+- Readiness checks the configured DB file read-only, executes `SELECT 1`, and verifies the `runs`, `case_results`, `assertion_results`, and `web_sessions` tables.
 - Startup initializes the configured database once; initialization errors leave the app degraded and `/healthz` returns `503`.
 - `:memory:` is not supported for this readiness lifecycle because the startup connection closes before requests are served.
 ## Dispatch-Evidence Completion Pass
@@ -63,3 +63,35 @@
 - Next: GPT source-diff inspection, followed by AGY independent audit. Preserve all current worktree changes.
 - Final dispatch-evidence check: setup/test deadline gates set `False` in `execution/service.py`; synthetic gates set `False` in both `WorkflowExecutionResult.to_run_result()` and multi-workflow aggregation. This pass did not find a None propagation gap.
 - Latest full-suite result: 827 passed, 0 warnings with `NO_PROXY` and `no_proxy` unset. `git diff --check` reports line-ending/CRLF additions in `src/apiscope/cli/main.py` and `src/apiscope/web/templates.py`, plus one extra blank line at EOF in `.ai/REPORT.md`; do not normalize unrelated line endings.
+## Phase 2B-1 — Single-Operator Authentication and Sessions
+
+- **State:** `REVIEW_AGY`
+- **Active Owner:** `Antigravity (agy)`
+- **Implemented:** salted scrypt password verifier; loopback one-time password and non-loopback explicit-password enforcement; SQLite hashed-token sessions; login/logout and centralized route protection; safe local `next` redirects; config, Docker/CI credential provisioning and real-login test clients.
+- **Public routes:** `GET /healthz`, `GET /login`, `POST /login`. All other registered routes require a valid session. Browser GET unauthenticated responses redirect 303; APIs and downloads return 401 JSON.
+- **Schema/settings:** `web_sessions(token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)`; default 28800-second absolute TTL, accepted range 300–86400. Env: `APISCOPE_AUTH_PASSWORD`, `APISCOPE_SESSION_TTL_SECONDS`, `APISCOPE_COOKIE_SECURE`.
+- **Verification:** Ruff passed; format passed (209 files); focused web suite 95 passed; full suite 831 passed, no warnings.
+- **Scope remaining:** Transitional CSRF is preserved but not complete. Phase 2B-2 session-bound CSRF and Phase 2B-3 outbound mutation-safety remain pending. Do not begin those subphases before review.
+
+## Phase 2B-1 GPT Review Corrections
+
+- Docker CI now checks public `/healthz`, unauthenticated `/api/health` = 401, then authenticates with the disposable CI password and checks empty-history `/api/health` = 404 using the retained session cookie.
+- Unset and empty passwords are treated as unconfigured. Loopback generates the one-time password; non-loopback rejects. `APISCOPE_COOKIE_SECURE` accepts true/false, 1/0, yes/no and rejects malformed values.
+- Added tests for both password absence forms across bind classes, secure-cookie parsing, session fixation, token-hash-only persistence, cookie attributes, storage failures, fail-closed authentication and secret non-disclosure.
+- 2B-2 CSRF redesign and 2B-3 mutation-safety remain pending. Phase 2B-1 is awaiting GPT review, then AGY audit.
+- Verification: Ruff passed; format check passed (209 files); full test suite 844 passed, 0 warnings; `docker compose config -q` passed. Docker daemon is unavailable, so local runtime smoke was not executed.
+
+## Phase 2B-1 Final GPT Review Corrections
+
+- Database readiness now requires `web_sessions`; an otherwise complete legacy schema missing it reports unavailable through the unchanged `/healthz` response contract.
+- Logout revocation storage failures return generic 503 without a success redirect or cookie-clearing header.
+- Unauthenticated approval is tested with raw lifespan-enabled TestClient (401); authenticated planning/approval stays separate.
+- Verification: Ruff passed; format passed (209 files); focused tests 60 passed; full suite 846 passed, 0 warnings. Pending GPT review and AGY audit; no approval declared.
+
+
+## Phase 2B-1 Final Security Hardening
+
+- Whitespace-only passwords are rejected; meaningful spaces are preserved and minimum length remains 16. Direct factory use without resolved bind configuration requires an explicit password. CLI-resolved loopback retains ephemeral provisioning; non-loopback still requires a configured password.
+- Regression tests cover 16-space rejection, meaningful-space success, minimum length, direct factory fail-closed behavior, and both CLI bind cases.
+- Historical readiness contract now lists `runs`, `case_results`, `assertion_results`, and `web_sessions` as required tables.
+- Verification: Ruff passed; formatting passed (209 files); focused auth/CLI tests 32 passed; full suite 850 passed, 0 warnings. Pending final GPT review; no Phase 2B-1 approval declared.

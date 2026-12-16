@@ -1,3 +1,27 @@
+## 2026-12-16 — Phase 2B-1 Final Security Hardening
+- Rejects whitespace-only passwords while retaining meaningful spaces and the 16-character minimum; direct `create_web_app()` calls without resolved bind config now require an explicit password, while CLI-resolved loopback still generates an ephemeral one and non-loopback still rejects missing credentials.
+- Tests cover sixteen-space rejection, meaningful embedded/trailing spaces, minimum length, direct factory fail-closed behavior, and CLI loopback/non-loopback policy.
+- Updated historical `/healthz` readiness documentation to include all required tables: `runs`, `case_results`, `assertion_results`, `web_sessions`.
+- Verification via `.venv`: Ruff passed; formatting passed (209 files); focused auth/CLI tests 32 passed; full suite 850 passed, 0 warnings.
+- Phase 2B-1 remains subject to final GPT review; 2B-2 and 2B-3 remain deferred.
+## 2026-12-16 — Phase 2B-1 Final GPT Review Corrections
+- `REQUIRED_TABLES` now includes `web_sessions`; readiness fails for otherwise valid databases missing the authentication session table. `/healthz` response format is unchanged.
+- Logout now returns generic HTTP 503 on SQLite/OS revocation errors without success redirect or cookie-clearing response.
+- Planning approval regression now uses a raw lifespan-enabled TestClient and asserts unauthenticated 401; authenticated approval flow remains separate.
+- Verification via `.venv`: Ruff passed; format check passed (209 files); focused healthz/auth/professional-dashboard tests 60 passed; full suite 846 passed, 0 warnings.
+- Phase 2B-1 remains pending GPT source review and AGY independent audit; 2B-2 and 2B-3 remain deferred.
+## 2026-12-16 — Phase 2B-1 GPT Review Corrections
+- Corrected Docker smoke to assert unauthenticated `/api/health` is 401, log in using disposable CI credentials, retain the cookie jar, and assert authenticated empty-history `/api/health` remains 404; `/healthz` unchanged.
+- Empty/unset auth passwords now follow loopback ephemeral/non-loopback reject policy; malformed `APISCOPE_COOKIE_SECURE` now raises `ConfigurationError` (valid true/false, 1/0, yes/no; default false).
+- Added auth regressions for empty/unset bind configurations, cookie flags, session fixation, hash-only persistence, storage/auth DB failure closure, and secret leakage.
+- Verification via `.venv`: Ruff passed; formatting passed (209 files); full suite 844 passed, 0 warnings. `docker compose config -q` passed; Docker daemon unavailable, so runtime smoke was not run.
+- Scope remains Phase 2B-1; session-bound CSRF redesign (2B-2) and mutation safety (2B-3) remain deferred. No approval declared.
+## 2026-12-16 — Phase 2B-1 Single-Operator Authentication
+- Implemented password verification with salted scrypt, loopback-only ephemeral credentials, bind-host enforcement, SQLite `web_sessions` hashed-token storage, absolute TTL, and login/logout routes with protected-route middleware.
+- Public routes: `GET /healthz`, `GET /login`, `POST /login`; every other registered route requires a valid server-side session. Login redirects are restricted to safe local paths.
+- New settings: `APISCOPE_AUTH_PASSWORD`, `APISCOPE_SESSION_TTL_SECONDS` (300–86400; default 28800), and `APISCOPE_COOKIE_SECURE`; `.env.example`, Compose password forwarding, and disposable CI smoke credentials updated.
+- Existing web tests now authenticate through the real login endpoint; new auth integration tests cover every registered route, login/logout, session expiry and loopback/non-loopback handling.
+- Verification: Ruff passed; formatting passed (209 files); full suite 831 passed. Phase 2B-2 universal session-bound CSRF and Phase 2B-3 mutation-safety work remain pending; Docker runtime status was not independently verified in this pass.
 ## 2026-12-16 — Phase 2A Dispatch-Evidence Final Corrections
 - Files changed this pass: `src/apiscope/core/executor.py`, `src/apiscope/execution/service.py`, `src/apiscope/execution/models.py`, `tests/unit/test_dispatch_evidence.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
 - Redirect hop exceptions now preserve prior successful dispatch evidence; initial hop semantics and retries remain unchanged. Workflow deadline and synthetic pre-execution gates carry `False` through CaseResult conversion.
