@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -211,3 +212,150 @@ def test_cli_serve_check_only_validates_config_and_returns_0_or_3() -> None:
     assert result_missing_health.exit_code == 3
     h_err = result_missing_health.stderr or result_missing_health.stdout
     assert "not found" in h_err or "does not exist" in h_err
+
+
+def test_cli_serve_uses_environment_and_explicit_cli_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Environment variables act as fallback; explicit CLI values always win."""
+    env_db = tmp_path / "env_history.db"
+    monkeypatch.setenv("APISCOPE_HOST", "0.0.0.0")
+    monkeypatch.setenv("APISCOPE_PORT", "9100")
+    monkeypatch.setenv("APISCOPE_DB_PATH", str(env_db))
+
+    result_env = runner.invoke(cli_app, ["serve", "--check-only"])
+    assert result_env.exit_code == 0
+    assert "http://0.0.0.0:9100" in result_env.stdout
+    assert "env_history.db" in result_env.stdout
+
+    # Docker-style explicit flags must keep overriding the environment
+    result_explicit = runner.invoke(
+        cli_app,
+        [
+            "serve",
+            "--check-only",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8000",
+            "--db",
+            "/app/.apiscope/history.db",
+        ],
+    )
+    assert result_explicit.exit_code == 0
+    assert "http://0.0.0.0:8000" in result_explicit.stdout
+    assert "history.db" in result_explicit.stdout
+    assert "env_history.db" not in result_explicit.stdout
+
+
+def test_cli_serve_invalid_environment_port_fails_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An out-of-range APISCOPE_PORT must fail with exit code 3 and a clear error."""
+    monkeypatch.setenv("APISCOPE_PORT", "99999")
+
+    result = runner.invoke(cli_app, ["serve", "--check-only"])
+    assert result.exit_code == 3
+    err = result.stderr or result.stdout
+    assert "Port must be between 1 and 65535" in err
+    assert "APISCOPE_PORT" in err
+
+
+# ---------------------------------------------------------------------------
+# Phase 2A corrections: end-to-end configuration precedence (Blocker 3)
+# ---------------------------------------------------------------------------
+
+
+def _clear_apiscope_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove inherited ApiScope environment values so each case is isolated."""
+    for name in ("APISCOPE_HOST", "APISCOPE_PORT", "APISCOPE_DB_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_cli_serve_explicit_port_overrides_invalid_environment_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit --port must win over an invalid APISCOPE_PORT end to end."""
+    _clear_apiscope_env(monkeypatch)
+    monkeypatch.setenv("APISCOPE_PORT", "99999")
+
+    result = runner.invoke(cli_app, ["serve", "--check-only", "--port", "8000"])
+    assert result.exit_code == 0, result.stdout
+    assert ":8000" in result.stdout
+
+
+def test_cli_serve_explicit_db_and_host_override_invalid_environment_db_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Explicit --db/--host must win over a blank APISCOPE_DB_PATH end to end."""
+    _clear_apiscope_env(monkeypatch)
+    monkeypatch.setenv("APISCOPE_DB_PATH", "   ")
+    cli_db = tmp_path / "cli.db"
+
+    result = runner.invoke(
+        cli_app,
+        [
+            "serve",
+            "--check-only",
+            "--db",
+            str(cli_db),
+            "--host",
+            "127.0.0.1",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "cli.db" in result.stdout
+    assert "http://127.0.0.1:" in result.stdout
+
+
+def test_cli_serve_invalid_environment_db_path_without_override_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blank APISCOPE_DB_PATH without a CLI override must still fail validation."""
+    _clear_apiscope_env(monkeypatch)
+    monkeypatch.setenv("APISCOPE_DB_PATH", "   ")
+
+    result = runner.invoke(cli_app, ["serve", "--check-only"])
+    assert result.exit_code == 3
+    err = result.stderr or result.stdout
+    assert "Database path cannot be empty" in err
+
+
+def test_injected_app_config_is_not_reloaded_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An injected AppConfig must reach the executor without re-reading the environment."""
+    from apiscope.core import executor as executor_module
+    from apiscope.core.config import AppConfig
+
+    def _fail() -> AppConfig:
+        raise AssertionError("get_config() must not be called when config is injected")
+
+    monkeypatch.setattr(executor_module, "get_config", _fail)
+
+    app = create_web_app(
+        DashboardConfig(db_path=tmp_path / "injected.db", base_dir=tmp_path),
+        app_config=AppConfig(host="127.0.0.1", port=8000, db_path="injected.db"),
+    )
+    assert app is not None
+
+
+def test_run_service_without_injected_config_still_loads_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing callers that pass no config keep the environment-backed default."""
+    from apiscope.core import executor as executor_module
+
+    calls: list[int] = []
+    real_get_config = executor_module.get_config
+
+    def _spy():  # type: ignore[no-untyped-def]
+        calls.append(1)
+        return real_get_config()
+
+    monkeypatch.setattr(executor_module, "get_config", _spy)
+
+    RunService()
+    assert calls

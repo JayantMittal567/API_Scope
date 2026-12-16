@@ -40,6 +40,7 @@ from apiscope.analysis.zombie_service import (
 )
 from apiscope.compiler.service import TestPlanCompiler
 from apiscope.contract.service import ContractAnalysisService
+from apiscope.core.config import load_config, resolve_serve_settings
 from apiscope.core.exceptions import (
     ApiScopeError,
     ConfigurationError,
@@ -1387,27 +1388,30 @@ def health(
 @app.command()
 def serve(
     host: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--host",
-            help="Bind host (defaults to 127.0.0.1 for local safety)",
+            help="Bind host (defaults to 127.0.0.1, or APISCOPE_HOST)",
         ),
-    ] = "127.0.0.1",
+    ] = None,
     port: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--port",
             "-p",
-            help="Bind port (1-65535)",
+            help="Bind port 1-65535 (defaults to 8080, or APISCOPE_PORT)",
         ),
-    ] = 8080,
+    ] = None,
     db: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--db",
-            help="Path to SQLite history database",
+            help=(
+                "Path to SQLite history database "
+                "(defaults to .apiscope/history.db, or APISCOPE_DB_PATH)"
+            ),
         ),
-    ] = Path(".apiscope/history.db"),
+    ] = None,
     spec: Annotated[
         Path | None,
         typer.Option(
@@ -1454,6 +1458,8 @@ def serve(
 ) -> None:
     """Launch the ApiScope Web Dashboard with FastAPI and Chart.js."""
     try:
+        host, port, db = resolve_serve_settings(host, port, db)
+
         if port < 1 or port > 65535:
             raise ConfigurationError("Port must be between 1 and 65535")
 
@@ -1495,7 +1501,12 @@ def serve(
             baseline_p95_ms=baseline_p95,
         )
 
-        web_app = create_web_app(config)
+        web_app = create_web_app(
+            config,
+            app_config=load_config(
+                overrides={"host": host, "port": port, "db_path": str(db)}
+            ),
+        )
         typer.echo(f"ApiScope Dashboard ready at http://{host}:{port} (DB: {db})")
 
         if check_only:

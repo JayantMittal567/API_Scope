@@ -68,6 +68,7 @@ class WorkflowStepResult:
     skip_reason: str | None = None
     correlation_id: str = ""
     created_resource: CreatedResource | None = None
+    dispatch_attempted: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert step result to dictionary."""
@@ -88,6 +89,7 @@ class WorkflowStepResult:
             "error_message": self.error_message,
             "skip_reason": self.skip_reason,
             "correlation_id": self.correlation_id,
+            "dispatch_attempted": self.dispatch_attempted,
             "created_resource": (
                 self.created_resource.to_dict() if self.created_resource else None
             ),
@@ -119,6 +121,7 @@ class WorkflowStepResult:
             error_message=self.error_message,
             skip_reason=self.skip_reason,
             correlation_id=self.correlation_id,
+            dispatch_attempted=self.dispatch_attempted,
         )
 
 
@@ -223,6 +226,7 @@ class WorkflowExecutionResult:
                     extracted_variables={},
                     extraction_errors=[],
                     error_message=self.error_message,
+                    dispatch_attempted=False,
                 )
             ]
         passed = sum(1 for c in case_results if c.status == CaseStatus.PASSED)

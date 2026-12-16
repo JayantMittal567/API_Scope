@@ -32,6 +32,7 @@ from apiscope.analysis.zombie_service import (
     ZombieService,
     load_access_log,
 )
+from apiscope.core.config import AppConfig
 from apiscope.core.exceptions import (
     ApiScopeError,
     ConfigurationError,
@@ -179,18 +180,23 @@ def _load_suite_safely(suite_path: str, base_dir: Path) -> TestCollection:
 def create_web_app(
     config: DashboardConfig | None = None,
     run_service: RunService | None = None,
+    app_config: AppConfig | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI web dashboard application.
 
     Args:
         config: Optional dashboard configuration settings.
         run_service: Optional RunService instance for suite execution.
+        app_config: Optional already-resolved application configuration. When
+            provided it is injected into the default RunService so downstream
+            components never re-read and re-validate overridden environment
+            values.
 
     Returns:
         Configured FastAPI application instance.
     """
     cfg = config or DashboardConfig()
-    runner = run_service or RunService()
+    runner = run_service or RunService(config=app_config)
     jinja_env = create_jinja_environment()
 
     @asynccontextmanager
@@ -523,10 +529,8 @@ def create_web_app(
 
         search_dirs = [
             cfg.output_dir,
-            cfg.base_dir / "stockpile_tests",
             cfg.base_dir / ".apiscope",
             cfg.base_dir / ".apiscope" / "reports",
-            cfg.base_dir,
         ]
         target_file = find_artifact_path(filename, search_dirs)
         if target_file is None or not target_file.is_file():

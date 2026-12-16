@@ -52,6 +52,7 @@ class CaseResult:
     row_index: int | None = None
     response_body: str = ""
     correlation_id: str = ""
+    dispatch_attempted: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to a 100% JSON-serializable dictionary."""
@@ -78,6 +79,7 @@ class CaseResult:
             "row_index": self.row_index,
             "response_body": self.response_body,
             "correlation_id": self.correlation_id,
+            "dispatch_attempted": self.dispatch_attempted,
         }
 
 

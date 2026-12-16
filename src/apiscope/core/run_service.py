@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from apiscope.definitions.environment import Environment
 
 from apiscope.core.assertions.engine import AssertionEngine
+from apiscope.core.config import AppConfig
 from apiscope.core.contracts import (
     AssertionEngineProtocol,
     ExtractorProtocol,
@@ -29,7 +30,11 @@ from apiscope.core.contracts import (
 from apiscope.core.exceptions import (
     DefinitionError,
 )
-from apiscope.core.executor import RequestExecutor, _sanitize_url
+from apiscope.core.executor import (
+    DISPATCH_ATTEMPTED_ATTRIBUTE,
+    RequestExecutor,
+    _sanitize_url,
+)
 from apiscope.core.extractor import Extractor
 from apiscope.core.logging_config import get_logger, redact_sensitive_text
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
@@ -94,6 +99,7 @@ class RunService:
         correlation_id_generator: Callable[[], str] | None = None,
         max_run_duration_seconds: float = 300.0,
         safety_policy: ExecutionSafetyPolicy | None = None,
+        config: AppConfig | None = None,
     ) -> None:
         """Initialize RunService with pluggable execution dependencies.
 
@@ -107,8 +113,11 @@ class RunService:
             correlation_id_generator: Generator returning unique correlation ID string.
             max_run_duration_seconds: Hard ceiling on suite run duration in seconds.
             safety_policy: Optional execution safety policy (defaults to read-only).
+            config: Optional already-resolved application configuration injected into
+                the default RequestExecutor so it is not re-loaded from the
+                environment.
         """
-        self._executor = executor or RequestExecutor()
+        self._executor = executor or RequestExecutor(config=config)
         self._resolver = resolver or VariableResolver()
         self._assertion_engine = assertion_engine or AssertionEngine()
         self._extractor = extractor or Extractor()
@@ -560,6 +569,7 @@ class RunService:
                     sanitized_err = self._mask_text(
                         str(exc), self._get_secret_values(known_secrets, runtime_vars)
                     )
+                    dispatch_evidence = getattr(exc, DISPATCH_ATTEMPTED_ATTRIBUTE, None)
                     for var in test_def.extract:
                         if var not in runtime_vars:
                             failed_chain_variables.add(var)
@@ -589,6 +599,11 @@ class RunService:
                             skip_reason=None,
                             row_index=row_index,
                             correlation_id=corr_id,
+                            dispatch_attempted=(
+                                None
+                                if dispatch_evidence is None
+                                else bool(dispatch_evidence)
+                            ),
                         )
                     )
                     continue
@@ -690,6 +705,7 @@ class RunService:
                         row_index=row_index,
                         response_body=masked_body,
                         correlation_id=corr_id,
+                        dispatch_attempted=True,
                     )
                 )
 

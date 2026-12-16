@@ -370,29 +370,35 @@ _OVERVIEW_TEMPLATE = """{% extends "base.html" %}
   </div>
 </div>
 
+{% if data.data_state == 'no_run' %}
+<div class="alert alert-info">{{ data.empty_message }}</div>
+{% elif data.data_state == 'history_unavailable' %}
+<div class="alert alert-warning">{{ data.empty_message }}</div>
+{% endif %}
+
 <div class="stats-grid">
   <div class="stat-card">
     <div class="stat-value">{{ data.total_documented }}</div>
     <div class="stat-label">Documented Operations</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#2563eb;">{{ data.attempted_ops }}</div>
+    <div class="stat-value" style="color:#2563eb;">{% if data.attempted_ops is not none %}{{ data.attempted_ops }}{% else %}Not assessed{% endif %}</div>
     <div class="stat-label">Exercised Operations</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#166534;">{{ data.passed_ops }}</div>
+    <div class="stat-value" style="color:#166534;">{% if data.passed_ops is not none %}{{ data.passed_ops }}{% else %}Not assessed{% endif %}</div>
     <div class="stat-label">Passed Operations</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#b91c1c;">{{ data.failed_ops }}</div>
+    <div class="stat-value" style="color:#b91c1c;">{% if data.failed_ops is not none %}{{ data.failed_ops }}{% else %}Not assessed{% endif %}</div>
     <div class="stat-label">Failed Operations</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#64748b;">{{ data.blocked_ops }}</div>
-    <div class="stat-label">Blocked Mutations</div>
+    <div class="stat-value" style="color:#64748b;">{% if data.blocked_ops is not none %}{{ data.blocked_ops }}{% else %}Not assessed{% endif %}</div>
+    <div class="stat-label">Blocked Operations</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#92400e;">{{ data.untested_ops }}</div>
+    <div class="stat-value" style="color:#92400e;">{% if data.untested_ops is not none %}{{ data.untested_ops }}{% else %}Not assessed{% endif %}</div>
     <div class="stat-label">Untested Operations</div>
   </div>
 </div>
@@ -400,27 +406,43 @@ _OVERVIEW_TEMPLATE = """{% extends "base.html" %}
 <div style="display:grid; grid-template-columns: 2fr 1fr; gap:1.25rem; margin-bottom:1.25rem;">
   <div class="card" style="margin-bottom:0;">
     <div class="card-title">Operation Coverage Intelligence</div>
+    {% if not data.coverage_assessed %}
+    <div class="empty-state">
+      {% if not data.run_history_available %}
+      Operation coverage is not assessed &mdash; recorded run history could not be read.
+      {% elif not data.evidence_available %}
+      Operation coverage is not assessed &mdash; execution evidence for the latest recorded run is unavailable.
+      {% elif not data.has_spec %}
+      Operation coverage is not assessed &mdash; no OpenAPI specification is configured.
+      {% elif not data.dispatch_evidence_complete %}
+      Operation coverage is not assessed &mdash; dispatch evidence is unknown for {{ data.unknown_dispatch_ops }} documented operation(s).
+      {% else %}
+      Operation coverage is not assessed.
+      {% endif %}
+    </div>
+    {% else %}
     <div style="margin-bottom:1rem;">
       <div style="display:flex; justify-content:space-between; font-size:0.8rem; font-weight:600;">
-        <span>Read-Only Operations ({{ data.attempted_ops }} / {{ data.readonly_total }})</span>
-        <span>{{ data.readonly_pct }}%</span>
+        <span>Read-Only Operations ({% if data.readonly_total > 0 %}{{ data.attempted_readonly_ops }} / {{ data.readonly_total }}{% else %}Not assessed{% endif %})</span>
+        <span>{% if data.readonly_pct is not none %}{{ data.readonly_pct }}%{% else %}Not assessed{% endif %}</span>
       </div>
-      <div class="progress-bar"><div class="progress-fill" style="width: {{ data.readonly_pct }}%; background:#10b981;"></div></div>
+      <div class="progress-bar"><div class="progress-fill" style="width: {{ data.readonly_pct or 0 }}%; background:#10b981;"></div></div>
     </div>
     <div style="margin-bottom:1rem;">
       <div style="display:flex; justify-content:space-between; font-size:0.8rem; font-weight:600;">
-        <span>Mutating Operations (0 / {{ data.mutation_total }} - Fenced by Policy)</span>
-        <span>{{ data.mutation_pct }}%</span>
+        <span>Mutating Operations ({% if data.mutation_total > 0 %}{{ data.attempted_mutation_ops }} / {{ data.mutation_total }}{% else %}Not assessed{% endif %})</span>
+        <span>{% if data.mutation_pct is not none %}{{ data.mutation_pct }}%{% else %}Not assessed{% endif %}</span>
       </div>
-      <div class="progress-bar"><div class="progress-fill" style="width: {{ data.mutation_pct }}%; background:#ef4444;"></div></div>
+      <div class="progress-bar"><div class="progress-fill" style="width: {{ data.mutation_pct or 0 }}%; background:#ef4444;"></div></div>
     </div>
     <div>
       <div style="display:flex; justify-content:space-between; font-size:0.8rem; font-weight:600;">
-        <span>Overall Verified Coverage ({{ data.attempted_ops }} / {{ data.total_documented }})</span>
-        <span>{{ data.overall_pct }}%</span>
+        <span>Overall Attempted Coverage ({{ data.attempted_ops }} / {{ data.total_documented }})</span>
+        <span>{% if data.overall_pct is not none %}{{ data.overall_pct }}%{% else %}Not assessed{% endif %}</span>
       </div>
-      <div class="progress-bar"><div class="progress-fill" style="width: {{ data.overall_pct }}%;"></div></div>
+      <div class="progress-bar"><div class="progress-fill" style="width: {{ data.overall_pct or 0 }}%;"></div></div>
     </div>
+    {% endif %}
   </div>
 
   <div class="card" style="margin-bottom:0;">
@@ -499,7 +521,7 @@ _OVERVIEW_TEMPLATE = """{% extends "base.html" %}
           <td>{{ r.total_tests }}</td>
           <td><span class="badge badge-pass">{{ r.passed_tests }}</span></td>
           <td><span class="badge {% if r.failed_tests > 0 %}badge-fail{% else %}badge-skip{% endif %}">{{ r.failed_tests }}</span></td>
-          <td>{{ "%.1f"|format(r.duration_ms) }} ms</td>
+          <td>{% if r.duration_ms is not none %}{{ "%.1f"|format(r.duration_ms) }} ms{% else %}-{% endif %}</td>
           <td>
             <a href="/runs/{{ r.run_id }}" class="btn btn-secondary btn-sm">View Details</a>
             <a href="/runs/{{ r.run_id }}/download?format=json" class="btn btn-secondary btn-sm">JSON</a>
@@ -515,16 +537,17 @@ _OVERVIEW_TEMPLATE = """{% extends "base.html" %}
 
 {% block scripts %}
 <script>
+  {% if data.coverage_assessed %}
   if (window.Chart) {
     const ctx = document.getElementById('coverageDoughnutChart');
     if (ctx) {
       new Chart(ctx, {
         type: 'doughnut',
         data: {
-          labels: ['Passed GETs', 'Blocked Mutations', 'Untested GETs'],
+          labels: ['Passed Operations', 'Failed Operations', 'Blocked Operations', 'Untested Operations'],
           datasets: [{
-            data: [{{ data.passed_ops }}, {{ data.blocked_ops }}, {{ data.untested_ops }}],
-            backgroundColor: ['#10b981', '#cbd5e1', '#f59e0b'],
+            data: [{{ data.passed_ops }}, {{ data.failed_ops }}, {{ data.blocked_ops }}, {{ data.untested_ops }}],
+            backgroundColor: ['#10b981', '#ef4444', '#cbd5e1', '#f59e0b'],
             borderWidth: 1
           }]
         },
@@ -538,6 +561,7 @@ _OVERVIEW_TEMPLATE = """{% extends "base.html" %}
       });
     }
   }
+  {% endif %}
 </script>
 {% endblock %}
 """
@@ -594,13 +618,16 @@ _GUIDED_TEMPLATE = """{% extends "base.html" %}
 
 <div class="card">
   <div class="card-title">Workflow Lifecycle Stages</div>
+  {% if not data.has_manifest %}
+  <div class="alert alert-info">{{ data.empty_message }}</div>
+  {% endif %}
   <div style="display:flex; flex-direction:column; gap:0.75rem;">
     {% for s in data.stages %}
     <div style="border:1px solid var(--border); border-radius:6px; padding:0.85rem; background: {% if s.status == 'COMPLETED' %}#f8fafc{% elif s.status == 'COMPLETED_WITH_WARNINGS' %}#fffbeb{% else %}var(--surface){% endif %};">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.35rem;">
         <div>
           <strong style="font-size:0.95rem;">{{ s.title }}</strong>
-          <span style="font-size:0.75rem; color:var(--text-muted); margin-left:0.5rem;">({{ "%.1f"|format(s.duration_ms) }} ms)</span>
+          <span style="font-size:0.75rem; color:var(--text-muted); margin-left:0.5rem;">({% if s.duration_ms is not none %}{{ "%.1f"|format(s.duration_ms) }} ms{% else %}-{% endif %})</span>
         </div>
         <span class="badge {% if s.status == 'COMPLETED' %}badge-pass{% elif s.status == 'COMPLETED_WITH_WARNINGS' %}badge-warn{% elif s.status == 'NOT_STARTED' %}badge-skip{% else %}badge-fail{% endif %}">
           {{ s.status }}
@@ -663,6 +690,9 @@ _INTELLIGENCE_TEMPLATE = """{% extends "base.html" %}
 
 <div class="card">
   <div class="card-title">Discovered Modules</div>
+  {% if not data.modules %}
+  <div class="empty-state">{{ data.empty_message }}</div>
+  {% else %}
   <div style="display:grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap:0.75rem;">
     {% for m in data.modules %}
     <div style="border:1px solid var(--border); border-radius:6px; padding:0.75rem; background:var(--bg);">
@@ -673,10 +703,14 @@ _INTELLIGENCE_TEMPLATE = """{% extends "base.html" %}
     </div>
     {% endfor %}
   </div>
+  {% endif %}
 </div>
 
 <div class="card">
   <div class="card-title">Endpoint Inventory</div>
+  {% if not data.endpoints %}
+  <div class="empty-state">{{ data.empty_message }}</div>
+  {% else %}
   <div class="table-container">
     <table>
       <thead>
@@ -697,12 +731,13 @@ _INTELLIGENCE_TEMPLATE = """{% extends "base.html" %}
           <td><strong>{{ ep.module }}</strong></td>
           <td>{{ ep.operation_id or '-' }}</td>
           <td><span class="badge badge-info">{{ ep.provenance }}</span></td>
-          <td>{{ "%.2f"|format(ep.ast_confidence) }}</td>
+          <td>{% if ep.ast_confidence is not none %}{{ "%.2f"|format(ep.ast_confidence) }}{% else %}-{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  {% endif %}
 </div>
 
 <div class="card">
@@ -723,6 +758,9 @@ _INTELLIGENCE_TEMPLATE = """{% extends "base.html" %}
       {% for lim in data.limitations %}
       <li>{{ lim }}</li>
       {% endfor %}
+      {% if not data.limitations %}
+      <li>None recorded.</li>
+      {% endif %}
     </ul>
   </div>
 </div>
@@ -751,7 +789,7 @@ _PLANNING_TEMPLATE = """{% extends "base.html" %}
     <div class="stat-label">Pending Review</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#2563eb;">{{ data.summary.scenarios_by_origin.DETERMINISTIC or data.total_scenarios }}</div>
+    <div class="stat-value" style="color:#2563eb;">{{ data.summary.scenarios_by_origin.get('DETERMINISTIC', 0) }}</div>
     <div class="stat-label">Deterministic</div>
   </div>
 </div>
@@ -782,6 +820,9 @@ _PLANNING_TEMPLATE = """{% extends "base.html" %}
 
 <div class="card">
   <div class="card-title">Planned Scenarios</div>
+  {% if not data.scenarios %}
+  <div class="empty-state">{{ data.empty_message }}</div>
+  {% else %}
   <div class="table-container">
     <table>
       <thead>
@@ -810,6 +851,7 @@ _PLANNING_TEMPLATE = """{% extends "base.html" %}
       </tbody>
     </table>
   </div>
+  {% endif %}
 </div>
 {% endblock %}
 """
@@ -850,7 +892,7 @@ _EXECUTION_TEMPLATE = """{% extends "base.html" %}
 <div class="card">
   <div class="card-title">Recorded Test Execution Cases</div>
   {% if not data.cases %}
-  <div class="empty-state">No execution cases recorded.</div>
+  <div class="empty-state">{{ data.empty_message }}</div>
   {% else %}
   <div class="table-container">
     <table>
@@ -873,11 +915,13 @@ _EXECUTION_TEMPLATE = """{% extends "base.html" %}
           <td><strong>{{ c.status_code }}</strong></td>
           <td>{{ c.elapsed_ms }} ms</td>
           <td>
+            {% if c.assertions %}
             {% for a in c.assertions %}
             <div style="font-size:0.75rem; color:{% if a.passed %}#166534{% else %}#991b1b{% endif %};">
               {% if a.passed %}&check;{% else %}&cross;{% endif %} {{ a.type or a.rule_type }}: {{ a.message or 'Matched' }}
             </div>
             {% endfor %}
+            {% endif %}
             {% if c.error_message %}
             <div style="font-size:0.75rem; color:#991b1b; margin-top:0.25rem;">
               <strong>Error:</strong> {{ c.error_message }}
@@ -908,21 +952,24 @@ _TRUST_TEMPLATE = """{% extends "base.html" %}
     <div class="stat-label">Deduplicated Findings</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#166534;">{{ data.verdict_counts.PASS_WITHIN_VERIFIED_COVERAGE or 0 }}</div>
+    <div class="stat-value" style="color:#166534;">{{ data.verdict_counts.get('PASS_WITHIN_VERIFIED_COVERAGE', 0) }}</div>
     <div class="stat-label">Verified Passes</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#64748b;">{{ data.verdict_counts.NOT_TESTED or 0 }}</div>
+    <div class="stat-value" style="color:#64748b;">{{ data.verdict_counts.get('NOT_TESTED', 0) }}</div>
     <div class="stat-label">Safely Untested</div>
   </div>
   <div class="stat-card">
-    <div class="stat-value" style="color:#b45309;">{{ data.verdict_counts.FIXTURE_OR_DEPENDENCY_ISSUE or 0 }}</div>
+    <div class="stat-value" style="color:#b45309;">{{ data.verdict_counts.get('FIXTURE_OR_DEPENDENCY_ISSUE', 0) }}</div>
     <div class="stat-label">Fixture Dependencies</div>
   </div>
 </div>
 
 <div class="card">
   <div class="card-title">Diagnostic Findings &amp; Evidence Audit</div>
+  {% if not data.findings %}
+  <div class="empty-state">{{ data.empty_message }}</div>
+  {% endif %}
   {% for f in data.findings %}
   <div style="border:1px solid var(--border); border-radius:6px; padding:1rem; margin-bottom:1rem; background:var(--bg);">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
@@ -987,12 +1034,18 @@ _TRUST_TEMPLATE = """{% extends "base.html" %}
       {% for lim in data.evidence_limitations %}
       <li>{{ lim }}</li>
       {% endfor %}
+      {% if not data.evidence_limitations %}
+      <li>None recorded.</li>
+      {% endif %}
     </ul>
     <strong>Remaining Gaps:</strong>
     <ul style="padding-left:1.25rem; margin-top:0.25rem;">
       {% for gap in data.remaining_verification_gaps %}
       <li>{{ gap }}</li>
       {% endfor %}
+      {% if not data.remaining_verification_gaps %}
+      <li>None recorded.</li>
+      {% endif %}
     </ul>
   </div>
 </div>
@@ -1025,7 +1078,7 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
   </div>
   <div class="stat-card">
     <div class="stat-value">
-      {% if latest_run %}
+      {% if latest_run and latest_run.duration_ms is not none %}
         {{ "%.1f"|format(latest_run.duration_ms) }} ms
       {% else %}-{% endif %}
     </div>
@@ -1093,11 +1146,11 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
       <tbody>
         {% for pt in trends.points %}
         <tr>
-          <td><a href="/runs/{{ pt.run_id }}">{{ pt.run_id[:8] }}...</a></td>
-          <td>{{ pt.started_at[:19] }}</td>
-          <td>{{ "%.1f"|format(pt.pass_rate_pct) }}%</td>
-          <td>{{ "%.1f"|format(pt.avg_elapsed_ms) }} ms</td>
-          <td>{{ "%.1f"|format(pt.p95_elapsed_ms) }} ms</td>
+          <td><a href="/runs/{{ pt.run_id }}">{{ (pt.run_id or '')[:8] }}...</a></td>
+          <td>{{ (pt.started_at or '')[:19] }}</td>
+          <td>{% if pt.pass_rate_pct is not none %}{{ "%.1f"|format(pt.pass_rate_pct) }}%{% else %}-{% endif %}</td>
+          <td>{% if pt.avg_elapsed_ms is not none %}{{ "%.1f"|format(pt.avg_elapsed_ms) }} ms{% else %}-{% endif %}</td>
+          <td>{% if pt.p95_elapsed_ms is not none %}{{ "%.1f"|format(pt.p95_elapsed_ms) }} ms{% else %}-{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -1133,11 +1186,11 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
             <td>
               <a href="/runs/{{ r.run_id }}"
                  style="font-weight:600; color:var(--primary); text-decoration:none;">
-                {{ r.run_id[:8] }}...
+                {{ (r.run_id or '')[:8] }}...
               </a>
             </td>
             <td>{{ r.environment_name or "default" }}</td>
-            <td>{{ r.started_at[:19] }}</td>
+            <td>{{ (r.started_at or '')[:19] }}</td>
             <td><strong>{{ r.total_tests }}</strong></td>
             <td><span class="badge badge-passed">{{ r.passed_tests }}</span></td>
             <td>
@@ -1155,7 +1208,7 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
                 <span class="badge badge-skipped">{{ r.skipped_tests }}</span>
               {% else %}0{% endif %}
             </td>
-            <td>{{ "%.1f"|format(r.duration_ms) }} ms</td>
+            <td>{% if r.duration_ms is not none %}{{ "%.1f"|format(r.duration_ms) }} ms{% else %}-{% endif %}</td>
             <td>
               <a href="/runs/{{ r.run_id }}"
                  class="btn btn-outline btn-sm">View</a>
@@ -1295,7 +1348,7 @@ function submitRun() {
 """
 
 _RUN_DETAIL_TEMPLATE = """{% extends "base.html" %}
-{% block title %}Run Detail &bull; {{ run.run_id[:8] }} &bull; ApiScope{% endblock %}
+{% block title %}Run Detail &bull; {{ (run.run_id or '')[:8] }} &bull; ApiScope{% endblock %}
 {% block content %}
 <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:1.5rem;">
   <div>
@@ -1304,8 +1357,8 @@ _RUN_DETAIL_TEMPLATE = """{% extends "base.html" %}
     </h1>
     <p style="color:var(--text-muted); font-size:0.9rem;">
       Environment: <strong>{{ run.environment_name or "default" }}</strong> &bull;
-      Started: {{ run.started_at.isoformat()[:19] }} &bull;
-      Duration: {{ "%.1f"|format(run.duration_ms) }} ms
+      Started: {% if run.started_at %}{{ run.started_at.isoformat()[:19] }}{% else %}-{% endif %} &bull;
+      Duration: {% if run.duration_ms is not none %}{{ "%.1f"|format(run.duration_ms) }} ms{% else %}-{% endif %}
     </p>
   </div>
   <div style="display:flex; gap:0.5rem;">
@@ -1342,7 +1395,7 @@ _RUN_DETAIL_TEMPLATE = """{% extends "base.html" %}
 </div>
 
 <div class="card">
-  <div class="card-title">Test Cases ({{ run.results|length }})</div>
+  <div class="card-title">Test Cases ({{ (run.results or [])|length }})</div>
   <div class="table-container">
     <table>
       <thead>
@@ -1357,7 +1410,7 @@ _RUN_DETAIL_TEMPLATE = """{% extends "base.html" %}
         </tr>
       </thead>
       <tbody>
-        {% for case in run.results %}
+        {% for case in (run.results or []) %}
         <tr>
           <td><strong>{{ case.module }}</strong></td>
           <td>{{ case.test_name }}</td>

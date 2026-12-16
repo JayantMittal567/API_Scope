@@ -45,6 +45,10 @@ def _migrate_case_results_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE case_results ADD COLUMN "
             "correlation_id TEXT NOT NULL DEFAULT ''",
         ),
+        (
+            "dispatch_attempted",
+            "ALTER TABLE case_results ADD COLUMN dispatch_attempted INTEGER",
+        ),
     )
 
     def existing_columns() -> set[str]:
@@ -108,6 +112,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
             row_index INTEGER,
             response_body TEXT NOT NULL DEFAULT '',
             correlation_id TEXT NOT NULL DEFAULT '',
+            dispatch_attempted INTEGER,
             FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE CASCADE
         );
         """
@@ -265,9 +270,9 @@ class RunRepository:
                         elapsed_ms, request_headers_json, response_headers_json,
                         extracted_variables_json, extraction_errors_json,
                         error_message, skip_reason, row_index, response_body,
-                        correlation_id
+                        correlation_id, dispatch_attempted
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -295,6 +300,11 @@ class RunRepository:
                         case.row_index,
                         getattr(case, "response_body", "") or "",
                         getattr(case, "correlation_id", "") or "",
+                        (
+                            None
+                            if getattr(case, "dispatch_attempted", None) is None
+                            else (1 if case.dispatch_attempted else 0)
+                        ),
                     ),
                 )
                 case_id = cursor.lastrowid
@@ -402,6 +412,11 @@ class RunRepository:
                         row_index=c_row["row_index"],
                         response_body=dict(c_row).get("response_body", ""),
                         correlation_id=dict(c_row).get("correlation_id", ""),
+                        dispatch_attempted=(
+                            None
+                            if dict(c_row).get("dispatch_attempted") is None
+                            else bool(dict(c_row)["dispatch_attempted"])
+                        ),
                     )
                 )
 

@@ -27,7 +27,11 @@ from apiscope.core.contracts import (
     VariableResolverProtocol,
 )
 from apiscope.core.exceptions import DefinitionError
-from apiscope.core.executor import RequestExecutor, _sanitize_url
+from apiscope.core.executor import (
+    DISPATCH_ATTEMPTED_ATTRIBUTE,
+    RequestExecutor,
+    _sanitize_url,
+)
 from apiscope.core.extractor import Extractor
 from apiscope.core.logging_config import get_logger, redact_sensitive_text
 from apiscope.core.models import HttpMethod, HttpRequest
@@ -653,6 +657,7 @@ class WorkflowExecutionService:
                         method=s_act.method,
                         url=s_act.url,
                         error_message=setup_failure_reason,
+                        dispatch_attempted=False,
                     )
                 )
                 break
@@ -745,6 +750,7 @@ class WorkflowExecutionService:
                         method=t_act.method,
                         url=t_act.url,
                         error_message=f"Workflow execution exceeded timeout of {timeout_seconds}s.",
+                        dispatch_attempted=False,
                     )
                 )
                 break
@@ -954,6 +960,7 @@ class WorkflowExecutionService:
             response = self._executor.execute(http_req)
         except Exception as exc:
             elapsed = (self._clock() - t_start).total_seconds() * 1000.0
+            dispatch_evidence = getattr(exc, DISPATCH_ATTEMPTED_ATTRIBUTE, None)
             return WorkflowStepResult(
                 step_number=action.step_number,
                 name=action.name,
@@ -966,6 +973,9 @@ class WorkflowExecutionService:
                     str(exc), self._get_secret_values(known_secrets, runtime_vars)
                 ),
                 correlation_id=corr_id,
+                dispatch_attempted=(
+                    None if dispatch_evidence is None else bool(dispatch_evidence)
+                ),
             )
 
         elapsed = (self._clock() - t_start).total_seconds() * 1000.0
@@ -1013,6 +1023,7 @@ class WorkflowExecutionService:
             extraction_errors=extraction_errors,
             error_message="; ".join(extraction_errors) if extraction_errors else None,
             correlation_id=corr_id,
+            dispatch_attempted=True,
         )
 
     def _execute_cleanup_action(
@@ -1049,6 +1060,7 @@ class WorkflowExecutionService:
             response = self._executor.execute(http_req)
         except Exception as exc:
             elapsed = (self._clock() - t_start).total_seconds() * 1000.0
+            dispatch_evidence = getattr(exc, DISPATCH_ATTEMPTED_ATTRIBUTE, None)
             return WorkflowStepResult(
                 step_number=step_number,
                 name=f"[CLEANUP] Delete {action.name} ({resource_id})",
@@ -1061,6 +1073,9 @@ class WorkflowExecutionService:
                     str(exc), self._get_secret_values(known_secrets, runtime_vars)
                 ),
                 correlation_id=corr_id,
+                dispatch_attempted=(
+                    None if dispatch_evidence is None else bool(dispatch_evidence)
+                ),
             )
 
         elapsed = (self._clock() - t_start).total_seconds() * 1000.0
@@ -1084,6 +1099,7 @@ class WorkflowExecutionService:
                 else None
             ),
             correlation_id=corr_id,
+            dispatch_attempted=True,
         )
 
     def execute_workflows(
@@ -1141,6 +1157,7 @@ class WorkflowExecutionService:
                         extracted_variables={},
                         extraction_errors=[],
                         error_message=res.error_message,
+                        dispatch_attempted=False,
                     )
                 )
 

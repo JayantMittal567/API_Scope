@@ -352,6 +352,42 @@ def test_llm_config_from_env_autoloads_dotenv_file(
     assert os.environ.get("CUSTOM_LLM_KEY") == "auto-custom-key-789"
 
 
+def test_gemini_provider_configuration_preserved_without_secret_exposure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers: FR-50, NFR-03.
+
+    Gemini provider selection and API-key resolution must keep working while the
+    raw key never appears in repr, dictionary, or serialized form.
+    """
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "APISCOPE_LLM_API_KEY",
+        "APISCOPE_LLM_PROVIDER",
+        "OPENAI_API_KEY",
+        "GROQ_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-preserved-secret-321")
+
+    cfg = LLMConfig.from_env()
+    assert cfg.provider == "gemini"
+    assert cfg.api_key == "gemini-preserved-secret-321"
+    assert "generativelanguage" in cfg.base_url
+
+    assert "gemini-preserved-secret-321" not in repr(cfg)
+    assert "gemini-preserved-secret-321" not in str(cfg.to_dict())
+    assert cfg.to_dict()["api_key"] == "***"
+
+    # Explicit provider selection still wins without breaking key resolution
+    monkeypatch.setenv("APISCOPE_LLM_PROVIDER", "gemini")
+    explicit = LLMConfig.from_env(model="gemini-2.5-flash")
+    assert explicit.provider == "gemini"
+    assert explicit.model == "gemini-2.5-flash"
+    assert explicit.api_key == "gemini-preserved-secret-321"
+    assert "gemini-preserved-secret-321" not in repr(explicit)
+
+
 def test_live_http_llm_provider_openai_success() -> None:
     """Covers: FR-50, FR-51, NFR-03.
 

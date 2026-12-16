@@ -28,6 +28,8 @@ class AppConfig:
     db_path: str = "apiscope.db"
     log_level: str = "INFO"
     environment: str = "development"
+    host: str = "127.0.0.1"
+    port: int = 8080
 
 
 def _parse_timeout(value: Any) -> float:
@@ -60,6 +62,22 @@ def _parse_retries(value: Any) -> int:
             f"Invalid APISCOPE_MAX_RETRIES '{value}': cannot be negative."
         )
     return retries
+
+
+def _parse_port(value: Any) -> int:
+    """Parse and validate TCP port setting."""
+    try:
+        port = int(value)
+    except (ValueError, TypeError) as err:
+        raise ConfigurationError(
+            f"Invalid APISCOPE_PORT '{value}': must be an integer."
+        ) from err
+
+    if port < 1 or port > 65535:
+        raise ConfigurationError(
+            f"Port must be between 1 and 65535 (invalid APISCOPE_PORT '{value}')."
+        )
+    return port
 
 
 def _parse_log_level(value: Any) -> str:
@@ -132,6 +150,14 @@ def load_config(
         .lower()
     )
 
+    host_raw = overrides.get("host", os.getenv("APISCOPE_HOST", "127.0.0.1"))
+    host = str(host_raw).strip()
+    if not host:
+        raise ConfigurationError("Host cannot be empty.")
+
+    port_raw = overrides.get("port", os.getenv("APISCOPE_PORT", 8080))
+    port = _parse_port(port_raw)
+
     return AppConfig(
         app_name=app_name,
         app_version=app_version,
@@ -140,7 +166,46 @@ def load_config(
         db_path=db_path,
         log_level=log_level,
         environment=environment,
+        host=host,
+        port=port,
     )
+
+
+def resolve_serve_settings(
+    explicit_host: str | None = None,
+    explicit_port: int | None = None,
+    explicit_db_path: str | Path | None = None,
+    default_db_path: str | Path = ".apiscope/history.db",
+) -> tuple[str, int, Path]:
+    """Resolve dashboard bind settings at command execution time.
+
+    Precedence is explicit CLI value > environment variable > application default.
+    Explicit values are passed as configuration overrides so an overridden
+    environment variable is never read or validated. The database default is the
+    dashboard default rather than ``AppConfig.db_path`` so existing behavior is
+    preserved when ``APISCOPE_DB_PATH`` is unset.
+    """
+    overrides: dict[str, Any] = {}
+    if explicit_host is not None:
+        overrides["host"] = explicit_host
+    if explicit_port is not None:
+        overrides["port"] = explicit_port
+    if explicit_db_path is not None:
+        overrides["db_path"] = str(explicit_db_path)
+
+    cfg = load_config(overrides=overrides)
+
+    host = explicit_host if explicit_host is not None else cfg.host
+    port = explicit_port if explicit_port is not None else cfg.port
+
+    if explicit_db_path is not None:
+        db_path = Path(explicit_db_path)
+    elif os.getenv("APISCOPE_DB_PATH") is not None:
+        db_path = Path(cfg.db_path)
+    else:
+        db_path = Path(default_db_path)
+
+    return host, port, db_path
 
 
 def get_config() -> AppConfig:
