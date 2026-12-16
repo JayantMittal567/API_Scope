@@ -26,6 +26,40 @@ REQUIRED_TABLES: frozenset[str] = frozenset(
 )
 
 
+def _migrate_case_results_columns(conn: sqlite3.Connection) -> None:
+    """Add migrated case_results columns to legacy schemas.
+
+    Columns are detected before ALTER TABLE so repeated initialization stays
+    idempotent. A duplicate-column error is tolerated only when the column is
+    present afterwards, which happens when another process migrates the same
+    database concurrently; every other SQLite error propagates to the caller.
+    """
+    migrations = (
+        (
+            "response_body",
+            "ALTER TABLE case_results ADD COLUMN "
+            "response_body TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "correlation_id",
+            "ALTER TABLE case_results ADD COLUMN "
+            "correlation_id TEXT NOT NULL DEFAULT ''",
+        ),
+    )
+
+    def existing_columns() -> set[str]:
+        return {row[1] for row in conn.execute("PRAGMA table_info(case_results)")}
+
+    for column, statement in migrations:
+        if column in existing_columns():
+            continue
+        try:
+            conn.execute(statement)
+        except sqlite3.OperationalError:
+            if column not in existing_columns():
+                raise
+
+
 def initialize_schema(conn: sqlite3.Connection) -> None:
     """Create ApiScope database tables and indexes if they do not exist.
 
@@ -79,21 +113,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         """
     )
 
-    try:
-        col_rows = conn.execute("PRAGMA table_info(case_results)").fetchall()
-        col_names = [r[1] for r in col_rows]
-        if "response_body" not in col_names:
-            conn.execute(
-                "ALTER TABLE case_results ADD COLUMN "
-                "response_body TEXT NOT NULL DEFAULT ''"
-            )
-        if "correlation_id" not in col_names:
-            conn.execute(
-                "ALTER TABLE case_results ADD COLUMN "
-                "correlation_id TEXT NOT NULL DEFAULT ''"
-            )
-    except Exception:
-        pass
+    _migrate_case_results_columns(conn)
 
     conn.execute(
         """

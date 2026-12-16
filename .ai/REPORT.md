@@ -1,3 +1,10 @@
+## 2026-12-16 — Phase 1B: Core Python Bug Fixes & Hardening (`feat/v1-phase-1b-core-hardening`, baseline HEAD `145b3cb`)
+- Verified defects fixed: swallowed SQLite migration errors in `initialize_schema()` (now propagates, idempotent, race-tolerant) and `ApiKeyAuth` crash in `TestDefinition.to_http_request()`; latency environment guard probed and found correct (not reproduced, no source change).
+- Files modified: `src/apiscope/data/repositories.py`, `src/apiscope/definitions/models.py`, `README.md` (4 incorrect CLI flags: `--env-name`→`--environment`, `--db-path`→`--db`, `--use-ai`→`--ai`, `--allow-mutations`→`--allow-mutation`, each confirmed against `.venv` `--help`), `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- Tests added: 5 in `tests/unit/test_repositories.py`, 2 in `tests/unit/test_definitions.py`, 7 parametrized characterization cases in `tests/unit/test_latency_drift.py` (14 total).
+- Verification: `ruff check .` All checks passed; `ruff format --check .` 204 files already formatted; `pytest tests -q` 756 passed (742 baseline + 14 new) with `NO_PROXY` unset, and 64 failed / 692 passed as-is — identical to the pre-existing `NO_PROXY`/`httpx` environment failures.
+- Deferred as instructed (untouched): `src/apiscope/data/repository.py` + `BaseRepository` re-export, duplicate return in `src/apiscope/benchmarking/service.py`; no staging, commit, or push performed.
+
 ## 2026-12-16 — Phase 1A CI Smoke Corrections
 - Files changed for this correction: `.github/workflows/ci.yml`, `.ai/REPORT.md`.
 - Exported `APISCOPE_HOST_PORT=18000` before both Compose starts; Compose maps loopback host 18000 to container 8000, while custom PORT=9090 remains unchanged.

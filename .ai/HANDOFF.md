@@ -1,5 +1,21 @@
 # HANDOFF.md
 
+- **Task:** Phase 1B — Core Python Bug Fixes & Hardening (`feat/v1-phase-1b-core-hardening`, baseline HEAD `145b3cb`)
+- **State:** `REVIEW_AGY`
+- **Active Owner:** `Antigravity (agy)`
+- **Completed changes (all independently reproduced before editing):**
+  1. `src/apiscope/data/repositories.py` — legacy `case_results` migration no longer swallows failures: new `_migrate_case_results_columns()` detects existing columns before `ALTER TABLE`, propagates every SQLite error, and tolerates a duplicate-column error only when the column is present afterwards (concurrent migrator race).
+  2. `src/apiscope/definitions/models.py` — `TestDefinition.to_http_request()` now resolves `ApiKeyAuth.value` through the resolver and rebuilds the auth object instead of crashing on the non-string branch.
+  3. `README.md` — four proven-incorrect CLI flags corrected against `.venv` `--help`: `guided --env-name`→`--environment`, `serve --db-path`→`--db`, `plan-tests --use-ai`→`--ai`, prose `--allow-mutations`→`--allow-mutation`. No CLI code changed.
+- **Skipped / not reproduced:** latency environment comparison (`src/apiscope/analysis/latency_drift.py`) — a 7-case truth table (strict/non-strict × origin/env match, `None`, empty) matched the documented intent, so no source change was made; only characterization tests were added.
+- **Explicitly deferred (untouched, per instruction):** `src/apiscope/data/repository.py`, `BaseRepository` and its re-export in `src/apiscope/data/__init__.py`; the duplicate return in `src/apiscope/benchmarking/service.py`.
+- **Tests added:** 5 in `tests/unit/test_repositories.py` (legacy migration, idempotent re-init, read-only failure propagation, concurrent-race tolerance, repository round-trip), 2 in `tests/unit/test_definitions.py` (header/query API key resolution with end-to-end placement), 7 parametrized characterization cases in `tests/unit/test_latency_drift.py`.
+- **Verification:** `ruff check .` All checks passed; `ruff format --check .` 204 files already formatted; `pytest tests -q` 756 passed (742 baseline + 14 new) with `NO_PROXY` unset; as-is this shell shows 64 failed / 692 passed, identical to the pre-existing baseline failures caused by `NO_PROXY=...,[::1],::1` breaking `httpx`.
+- **Remaining limitations:** the concurrent-migration race is exercised by a connection proxy, not by real multi-process contention; migration remains forward-only (no down-migration); `NO_PROXY` shell pollution must be unset to reproduce the full green suite.
+- **No staging, commit, or push was performed**; working tree contains only the six modified files listed above.
+
+## Historical — Phase 1A (Docker, Healthcheck and CI)
+
 - **Task:** Step 1 — Phase 1A (Docker, Healthcheck and CI)
 - **State:** `REVIEW_AGY`
 - **Active Owner:** `Antigravity (agy)`

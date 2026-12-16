@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
 import yaml
 
 from apiscope.analysis.latency_drift import (
@@ -289,3 +290,55 @@ def test_latency_drift_malformed_url_fallback() -> None:
     case_weird = _make_case("weird", url="")
     buckets = LatencyDriftAnalyzer._bucket_cases([case_weird])
     assert len(buckets) == 1
+
+
+SAME_ORIGIN_URL = "http://staging.internal:8080/api/items"
+OTHER_ORIGIN_URL = "http://prod.internal:8080/api/items"
+
+
+@pytest.mark.parametrize(
+    ("strict", "base_url", "curr_url", "base_env", "curr_env", "expected"),
+    [
+        (True, SAME_ORIGIN_URL, SAME_ORIGIN_URL, "staging", "staging", "REGRESSION"),
+        (True, SAME_ORIGIN_URL, SAME_ORIGIN_URL, "staging", "prod", "INCOMPATIBLE"),
+        (True, SAME_ORIGIN_URL, OTHER_ORIGIN_URL, "staging", "staging", "INCOMPATIBLE"),
+        (False, SAME_ORIGIN_URL, SAME_ORIGIN_URL, "staging", "staging", "REGRESSION"),
+        (False, SAME_ORIGIN_URL, OTHER_ORIGIN_URL, "staging", "prod", "REGRESSION"),
+        (True, SAME_ORIGIN_URL, SAME_ORIGIN_URL, None, "prod", "REGRESSION"),
+        (True, SAME_ORIGIN_URL, SAME_ORIGIN_URL, "", "", "REGRESSION"),
+    ],
+)
+def test_environment_guard_truth_table(
+    strict: bool,
+    base_url: str,
+    curr_url: str,
+    base_env: str | None,
+    curr_env: str | None,
+    expected: str,
+) -> None:
+    """Cross-environment rejection applies only under strict matching.
+
+    Guards the documented semantics of --strict-env/--allow-cross-env: rejection
+    requires strict matching plus a detectable origin or environment-name
+    mismatch, and absent environment metadata cannot prove a mismatch.
+    """
+    analyzer = LatencyDriftAnalyzer(
+        min_samples_threshold=5, strict_environment_match=strict
+    )
+    report = analyzer.compare_case_samples(
+        baseline_cases=[
+            _make_case(f"b_{i}", url=base_url, elapsed_ms=50.0) for i in range(6)
+        ],
+        current_cases=[
+            _make_case(f"c_{i}", url=curr_url, elapsed_ms=120.0) for i in range(6)
+        ],
+        baseline_env=base_env,
+        current_env=curr_env,
+    )
+
+    expected_verdict = (
+        DriftVerdict.INCOMPATIBLE_CONTEXT
+        if expected == "INCOMPATIBLE"
+        else DriftVerdict.REGRESSION_DETECTED
+    )
+    assert report.comparisons[0].verdict == expected_verdict

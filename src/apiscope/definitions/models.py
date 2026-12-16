@@ -154,7 +154,7 @@ class TestDefinition:
             elif isinstance(auth, ApiKeyAuth) and isinstance(auth.value, str):
                 auth = ApiKeyAuth(
                     name=auth.name,
-                    in_location=auth.in_location,
+                    location=auth.location,
                     value=res.resolve(auth.value, context),
                 )
             elif isinstance(auth, BasicAuth):

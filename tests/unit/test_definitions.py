@@ -21,7 +21,13 @@ from apiscope.core.exceptions import (
     VariableResolutionError,
 )
 from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
-from apiscope.core.models import BodyType, HttpMethod, HttpRequest
+from apiscope.core.models import (
+    ApiKeyAuth,
+    ApiKeyLocation,
+    BodyType,
+    HttpMethod,
+    HttpRequest,
+)
 from apiscope.core.variables import VariableResolver
 from apiscope.definitions.collection import (
     load_collection,
@@ -1038,3 +1044,78 @@ class TestRequestConversionAndExecution:
         req = HttpRequest(method="GET", url="https://api.example.com/test")
         assert req.method == HttpMethod.GET
         assert req.timeout == 30.0
+
+
+class TestApiKeyAuthConversion:
+    """Templated API key authentication must survive definition conversion."""
+
+    def _definition(self, location: str) -> TestDefinition:
+        return TestDefinition(
+            name="API key request",
+            module="users",
+            request=TestRequestDefinition(
+                method=HttpMethod.GET,
+                url="{{base_url}}/users",
+                auth=ApiKeyAuth(
+                    name="X-API-Key",
+                    value="{{api_key}}",
+                    location=location,
+                ),
+            ),
+        )
+
+    def _environment(self, secret: str) -> Environment:
+        return Environment(
+            name="dev",
+            variables={
+                "base_url": "https://api.example.com",
+                "api_key": secret,
+            },
+            secrets={"api_key"},
+        )
+
+    def test_header_api_key_resolves_and_is_injected_as_header(self) -> None:
+        """location='header' resolves the template and injects a header."""
+        secret = "header-secret-value-123"
+        http_req = self._definition("header").to_http_request(self._environment(secret))
+
+        assert isinstance(http_req.auth, ApiKeyAuth)
+        assert http_req.auth.get_value() == secret
+        assert http_req.auth.location is ApiKeyLocation.HEADER
+        assert secret not in repr(http_req.auth)
+        assert secret not in str(http_req.auth)
+        assert "***" in repr(http_req.auth)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers["X-API-Key"] == secret
+            assert "X-API-Key" not in str(request.url)
+            return httpx.Response(200)
+
+        executor = RequestExecutor(
+            transport=httpx.MockTransport(handler),
+            policy=TargetAccessPolicy(allowed_hosts=["api.example.com"]),
+        )
+        assert executor.execute(http_req).status_code == 200
+
+    def test_query_api_key_resolves_and_is_injected_as_query_parameter(self) -> None:
+        """location='query' resolves the template and injects a query parameter."""
+        secret = "query-secret-value-456"
+        http_req = self._definition("query").to_http_request(self._environment(secret))
+
+        assert isinstance(http_req.auth, ApiKeyAuth)
+        assert http_req.auth.get_value() == secret
+        assert http_req.auth.location is ApiKeyLocation.QUERY
+        assert secret not in repr(http_req.auth)
+        assert secret not in str(http_req.auth)
+        assert "***" in repr(http_req.auth)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.params["X-API-Key"] == secret
+            assert "x-api-key" not in request.headers
+            return httpx.Response(200)
+
+        executor = RequestExecutor(
+            transport=httpx.MockTransport(handler),
+            policy=TargetAccessPolicy(allowed_hosts=["api.example.com"]),
+        )
+        assert executor.execute(http_req).status_code == 200
