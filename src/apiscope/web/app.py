@@ -7,7 +7,10 @@ Task 27: Professional Dashboard, Guided Project Analysis & Evidence-Driven UX.
 from __future__ import annotations
 
 import json
+import sqlite3
 import urllib.parse
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,11 +38,15 @@ from apiscope.core.exceptions import (
     DefinitionError,
     PathTraversalError,
 )
-from apiscope.core.logging_config import redact_sensitive_text
+from apiscope.core.logging_config import get_logger, redact_sensitive_text
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
-from apiscope.data.repositories import RunRepository
+from apiscope.data.repositories import (
+    RunRepository,
+    check_database_readiness,
+    initialize_database,
+)
 from apiscope.definitions.collection import (
     TestCollection,
     load_collection,
@@ -68,6 +75,8 @@ from apiscope.web.security import (
     verify_csrf_token,
 )
 from apiscope.web.templates import create_jinja_environment
+
+logger = get_logger("web")
 
 
 @dataclass(frozen=True)
@@ -184,16 +193,42 @@ def create_web_app(
     runner = run_service or RunService()
     jinja_env = create_jinja_environment()
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Initialize the configured SQLite database before serving requests."""
+        try:
+            initialize_database(cfg.db_path)
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning(
+                "Database initialization failed (%s); starting in degraded mode",
+                type(exc).__name__,
+            )
+        yield
+
     app = FastAPI(
         title="ApiScope Dashboard",
         description="Automated API Testing, Health Monitoring & Trust Diagnostics",
         version="1.0.0",
+        lifespan=lifespan,
     )
 
     def _get_db_and_repo() -> tuple[DatabaseManager, RunRepository]:
         db_mgr = DatabaseManager(cfg.db_path)
         repo = RunRepository(db_mgr)
         return db_mgr, repo
+
+    @app.get("/healthz")
+    def readiness_probe() -> JSONResponse:
+        """Report application and SQLite database readiness for container health checks."""
+        if check_database_readiness(cfg.db_path):
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "ok", "database": "ready"},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "unavailable", "database": "error"},
+        )
 
     # -------------------------------------------------------------------------
     # HTML Views

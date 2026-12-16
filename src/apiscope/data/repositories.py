@@ -11,6 +11,7 @@ import json
 import math
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from apiscope.core.exceptions import ConfigurationError
@@ -19,6 +20,10 @@ from apiscope.data.connection import DatabaseManager
 from apiscope.reports.models import TrendPoint, TrendSummary
 
 MAX_HISTORY_LIMIT: int = 500
+
+REQUIRED_TABLES: frozenset[str] = frozenset(
+    {"runs", "case_results", "assertion_results"}
+)
 
 
 def initialize_schema(conn: sqlite3.Connection) -> None:
@@ -117,6 +122,60 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         "ON assertion_results (case_result_id);"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs (started_at);")
+
+
+def initialize_database(db_path: str | Path) -> None:
+    """Create the configured SQLite database file and required schema when absent.
+
+    Reuses the idempotent schema initialization performed by RunRepository and
+    releases every SQLite resource before returning.
+
+    Args:
+        db_path: Path to the configured SQLite database file.
+
+    Raises:
+        sqlite3.Error: If the database cannot be opened or initialized.
+        OSError: If the filesystem denies access to the database location.
+    """
+    db_manager = DatabaseManager(db_path)
+    try:
+        RunRepository(db_manager)
+    finally:
+        db_manager.close()
+
+
+def check_database_readiness(db_path: str | Path) -> bool:
+    """Report whether the configured SQLite database is present, readable and initialized.
+
+    The probe opens the database read-only so a missing, unreadable or corrupt
+    configured database is never masked by a newly created empty file.
+
+    Args:
+        db_path: Path to the configured SQLite database file.
+
+    Returns:
+        True when the database is reachable and contains the ApiScope schema.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        return False
+
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            conn.execute("SELECT 1").fetchone()
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return False
+
+    return REQUIRED_TABLES.issubset(tables)
 
 
 class RunRepository:
