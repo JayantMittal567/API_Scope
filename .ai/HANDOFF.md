@@ -2,6 +2,11 @@
 
 ## Current — Phase 2B-2C Dashboard Template and JavaScript CSRF Integration
 
+- **Phase 2B-3 Stage A:** `ExecutionSafetyPolicy` now accepts `allow_destructive: bool | None`; `None` preserves legacy inference, explicit false independently blocks destructive operations. Evaluation checks destructive permission only for DESTRUCTIVE risk. MUTATING still checks only mutation permission; UNKNOWN and production fencing remain unchanged.
+- **Compatibility:** all in-repository callers reviewed. CLI/orchestration callers omitting `allow_destructive` retain the prior mutation-implies-destructive behavior; explicit CLI and workflow destructive options remain honored. `clone()` copies resolved independent booleans, while explicit clone overrides change only the requested permission. No CLI, web, or workflow source was changed.
+- **Tests and verification:** `tests/unit/test_execution_safety_policy.py` 38 passed; full suite 911 passed, 0 warnings; Ruff passed; format check passed (213 files). Stage A awaits GPT review. Do not begin Stage B before review.
+- **Stage A files:** `src/apiscope/core/safety.py`, `tests/unit/test_execution_safety_policy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+
 - **State:** `REVIEW_GPT`; audit owner `REVIEW_GPT`. Implementation is complete and awaits GPT review followed by AGY's independent read-only audit. Phase 2B-2C is not approved.
 - **Final flaky-test correction:** in `tests/unit/test_web_artifact_gating.py::test_stale_stockpile_artifacts_are_ignored_without_stockpile_spec`, the `205 not in planning` check now parses visible HTML text with standard-library `HTMLParser`, excluding dynamic meta attributes and script/style content. It still checks absence of stale plan ID/title, scenario ID/name, `listExpenses`, and stale counts 205/60, and retains the visible no-plan assertion.
 - **Correction verification:** affected test repeated in 30 independent pytest runs: 30/30 passed. Full `tests/unit/test_web_artifact_gating.py`: 5 passed. Repository Ruff check passed; format check passed (213 files); full suite passed (900 passed, 0 warnings).

@@ -125,7 +125,7 @@ class ExecutionSafetyPolicy:
         self,
         mode: ExecutionMode | str = ExecutionMode.READ_ONLY,
         allow_mutations: bool = False,
-        allow_destructive: bool = False,
+        allow_destructive: bool | None = None,
         allowed_environments: Sequence[str] | set[str] | frozenset[str] | None = None,
         blocked_environments: Sequence[str] | set[str] | frozenset[str] | None = None,
         endpoint_overrides: dict[str, OperationRisk | str] | None = None,
@@ -148,8 +148,8 @@ class ExecutionSafetyPolicy:
         )
         self.allow_destructive = (
             allow_destructive
-            or (mode == ExecutionMode.PERMIT_ALL)
-            or self.allow_mutations
+            if allow_destructive is not None
+            else (mode == ExecutionMode.PERMIT_ALL or self.allow_mutations)
         )
 
         self.allowed_environments = frozenset(
@@ -333,9 +333,7 @@ class ExecutionSafetyPolicy:
                 )
 
         # 4. Check for mutation authorization
-        if risk == OperationRisk.DESTRUCTIVE and (
-            not self.allow_destructive and not self.allow_mutations
-        ):
+        if risk == OperationRisk.DESTRUCTIVE and not self.allow_destructive:
             return PolicyEvaluationResult(
                 permitted=False,
                 risk=risk,

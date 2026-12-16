@@ -1,3 +1,9 @@
+## 2026-12-16 — Phase 2B-3 Stage A Policy Permission Decoupling
+- `ExecutionSafetyPolicy.allow_destructive` now accepts `None` for legacy inference or explicit `True`/`False`; destructive evaluation depends only on that resolved permission.
+- Ordinary MUTATING permission remains independent; UNKNOWN and production mutations remain blocked, and classification/overrides are unchanged.
+- Added truth-table, independent-permission, clone, legacy mode and production regression tests; CLI callers retain inferred destructive behavior when they omit the argument.
+- Focused tests: 38 passed; full suite: 911 passed, 0 warnings; Ruff check passed; format check passed (213 files). Phase 2B-3 Stage A awaits GPT review before Stage B.
+
 ## 2026-12-16 — Phase 2B-2C CSRF Token Flake Correction
 - Updated `test_stale_stockpile_artifacts_are_ignored_without_stockpile_spec` to inspect visible planning HTML text via `html.parser`, excluding dynamic meta attributes and script/style content.
 - Preserved stale-artifact guarantees by asserting the stale plan ID/title, scenario ID/name, operation ID, and counts `205`/`60` are absent while the no-plan state remains visible.
