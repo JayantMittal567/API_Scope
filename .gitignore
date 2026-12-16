@@ -65,6 +65,7 @@ credentials.yaml
 
 # ApiScope runtime artifacts and state
 .apiscope/
+test_out/
 
 # Operating system files
 .DS_Store
