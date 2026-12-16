@@ -1,3 +1,22 @@
+## 2026-12-16 — Phase 2B-2B Targeted GPT Review Corrections
+- `CsrfAuthMiddleware` now treats only `POST /login` as a login submission; every other unsafe `/login` method uses authenticated session-bound CSRF, while POST login behavior is unchanged.
+- Multipart form inspection retains and closes its temporary Starlette `Request` in `finally`; body size limits and parsing semantics remain unchanged.
+- Added regressions for `PUT /login` rejecting the login form token and accepting a session token, and chunked URL-encoded form token extraction with exact downstream body replay.
+- Verification via `.venv`: Ruff check passed; format check passed (212 files); full `pytest tests -q` passed (895 passed, 0 warnings); no Git history operations performed.
+
+## 2026-12-16 — Phase 2B-2B Centralized CSRF Middleware and Login Protection
+- Added pure ASGI authentication-before-CSRF enforcement for every unsafe method, session-bound tokens, strict Origin/Referer checks, duplicate-header rejection, security response headers, and signed login-CSRF cookie/form validation.
+- Files: `src/apiscope/web/app.py`, `src/apiscope/web/security.py`, new `src/apiscope/web/middleware.py`, `tests/conftest.py`, `tests/integration/test_web_auth.py`, new `tests/integration/test_web_csrf_middleware.py`, `tests/unit/test_web_csrf_unit.py`, `tests/unit/test_web_professional_dashboard.py`.
+- Integration tests cover middleware ordering, future methods, login/session token cases, unchanged URL-encoded/chunked/JSON bodies, 413 oversized forms, unsupported content, duplicate headers, origins, and security headers on success/errors/downloads.
+- Verification via `.venv`: Ruff passed; format check passed (212 files); focused auth/middleware tests 65 passed; full suite 893 passed, 0 warnings.
+- Phase 2B-2B awaits GPT source review, then AGY audit; dashboard-wide forms/JavaScript remain 2B-2C. No approval declared.
+
+## 2026-12-16 — Phase 2B-2A CSRF Primitives and Configuration
+- Added validated `APISCOPE_CSRF_SECRET` resolution (32-byte ephemeral process key when absent/empty; explicit values require 32+ non-whitespace characters) and masked `DashboardConfig.csrf_secret` representation; legacy route helpers now use the resolved app-lifetime key.
+- Added pure session-bound and login double-submit CSRF generation/verification helpers with HMAC-SHA256 domain separation, bounded timestamps, constant-time MAC comparison, independent tab tokens and reusable pre-auth binding cookies.
+- Added pure strict Origin/Referer validation for trusted scheme + host, normalized effective ports and IPv6; no proxy-header trust or route enforcement was introduced.
+- Verification via `.venv`: Ruff passed; format check passed (210 files); focused CSRF/web security tests 50 passed; full suite 879 passed, 0 warnings.
+- CSRF enforcement is not yet universal; middleware/templates remain for 2B-2B/2B-2C. Multi-worker deployments must configure a shared explicit CSRF secret. This substep awaits GPT review.
 ## 2026-12-16 — Phase 2B-1 Final Security Hardening
 - Rejects whitespace-only passwords while retaining meaningful spaces and the 16-character minimum; direct `create_web_app()` calls without resolved bind config now require an explicit password, while CLI-resolved loopback still generates an ephemeral one and non-loopback still rejects missing credentials.
 - Tests cover sixteen-space rejection, meaningful embedded/trailing spaces, minimum length, direct factory fail-closed behavior, and CLI loopback/non-loopback policy.

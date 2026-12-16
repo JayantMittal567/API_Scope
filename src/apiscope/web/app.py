@@ -15,8 +15,7 @@ import sys
 import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -83,11 +82,13 @@ from apiscope.web.data_loader import (
     get_planning_data,
     get_trust_data,
 )
+from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
     generate_csrf_token,
+    generate_login_csrf_tokens,
+    resolve_csrf_secret,
     sanitize_display_context,
     validate_artifact_filename,
-    verify_csrf_token,
 )
 from apiscope.web.templates import create_jinja_environment
 
@@ -125,7 +126,7 @@ class DashboardConfig:
     environment_name: str = "test"
     is_isolated_env: bool = False
     allow_mutation: bool = False
-    csrf_secret: str = "apiscope-web-dashboard-csrf-secret"
+    csrf_secret: str | None = field(default=None, repr=False)
 
     __test__ = False
 
@@ -222,6 +223,13 @@ def create_web_app(
         Configured FastAPI application instance.
     """
     cfg = config or DashboardConfig()
+    explicit_csrf_secret = os.getenv("APISCOPE_CSRF_SECRET")
+    if explicit_csrf_secret is None:
+        explicit_csrf_secret = cfg.csrf_secret
+    try:
+        csrf_secret = resolve_csrf_secret(explicit_csrf_secret)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
     configured_password = os.getenv("APISCOPE_AUTH_PASSWORD")
     if configured_password and not configured_password.strip():
         raise ConfigurationError(
@@ -287,54 +295,25 @@ def create_web_app(
         lifespan=lifespan,
     )
 
-    @app.middleware("http")
-    async def authenticate(request: Request, call_next: Any) -> Response:
-        path = request.url.path
-        if (path, request.method) in {
-            ("/healthz", "GET"),
-            ("/login", "GET"),
-            ("/login", "POST"),
-        }:
-            return await call_next(request)
-        try:
-            token = request.cookies.get(SESSION_COOKIE, "")
-            db = DatabaseManager(cfg.db_path)
-            try:
-                valid = (
-                    SessionRepository(db).valid(
-                        token_hash(token), datetime.now(UTC).isoformat()
-                    )
-                    if token
-                    else False
-                )
-            finally:
-                db.close()
-        except (sqlite3.Error, OSError):
-            valid = False
-        if not valid:
-            if (
-                path.startswith("/api/")
-                or path.startswith("/artifacts/")
-                or path.endswith("/download")
-                or request.method != "GET"
-            ):
-                return JSONResponse(
-                    status_code=401, content={"error": "Authentication required"}
-                )
-            next_path = urllib.parse.quote(
-                request.url.path
-                + ("?" + request.url.query if request.url.query else ""),
-                safe="/?=&",
-            )
-            return RedirectResponse(f"/login?next={next_path}", status_code=303)
-        return await call_next(request)
-
     @app.get("/login", response_class=HTMLResponse)
-    def login_page(next: str = "/") -> HTMLResponse:
+    async def login_page(request: Request, next: str = "/") -> Response:
         safe_next = _safe_next(next)
-        return HTMLResponse(
-            f'<html><body><h1>ApiScope Login</h1><form method="post" action="/login"><input type="hidden" name="next" value="{html.escape(safe_next, quote=True)}"><label>Password <input type="password" name="password" required></label><button>Sign in</button></form></body></html>'
+        csrf_cookie, csrf_token = generate_login_csrf_tokens(
+            csrf_secret, request.cookies.get("apiscope_login_csrf")
         )
+        response = HTMLResponse(
+            f'<html><body><h1>ApiScope Login</h1><form method="post" action="/login"><input type="hidden" name="csrf_token" value="{html.escape(csrf_token, quote=True)}"><input type="hidden" name="next" value="{html.escape(safe_next, quote=True)}"><label>Password <input type="password" name="password" required></label><button>Sign in</button></form></body></html>'
+        )
+        response.set_cookie(
+            "apiscope_login_csrf",
+            csrf_cookie,
+            httponly=True,
+            samesite="lax",
+            path="/login",
+            max_age=1800,
+            secure=cookie_secure,
+        )
+        return response
 
     @app.post("/login")
     async def login(request: Request) -> Response:
@@ -372,6 +351,13 @@ def create_web_app(
             samesite="lax",
             path="/",
             max_age=session_ttl,
+            secure=cookie_secure,
+        )
+        response.delete_cookie(
+            "apiscope_login_csrf",
+            path="/login",
+            httponly=True,
+            samesite="lax",
             secure=cookie_secure,
         )
         return response
@@ -439,7 +425,7 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        csrf_token = generate_csrf_token(cfg.csrf_secret)
+        csrf_token = generate_csrf_token(csrf_secret)
         template = jinja_env.get_template("overview.html")
         rendered = template.render(
             data=overview_data,
@@ -458,7 +444,7 @@ def create_web_app(
             target_origin=cfg.target_origin,
             environment_name=cfg.environment_name,
         )
-        csrf_token = generate_csrf_token(cfg.csrf_secret)
+        csrf_token = generate_csrf_token(csrf_secret)
         template = jinja_env.get_template("guided.html")
         rendered = template.render(
             data=guided_data,
@@ -484,19 +470,7 @@ def create_web_app(
             parsed = urllib.parse.parse_qs(raw_body)
             body = {k: v[0] if v else "" for k, v in parsed.items()}
 
-        # 1. CSRF Verification
-        token = (
-            body.get("csrf_token")
-            or request.headers.get("x-csrf-token")
-            or request.headers.get("X-CSRF-Token")
-        )
-        if not verify_csrf_token(str(token) if token else None, cfg.csrf_secret):
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"error": "Invalid or missing CSRF token"},
-            )
-
-        # 2. Extract and validate parameters
+        # Extract and validate parameters after centralized authentication/CSRF checks.
         spec_path = body.get("spec_path") or (
             str(cfg.spec_path) if cfg.spec_path else None
         )
@@ -608,7 +582,7 @@ def create_web_app(
             cfg_output_dir=cfg.output_dir,
             cfg_spec_path=cfg.spec_path,
         )
-        csrf_token = generate_csrf_token(cfg.csrf_secret)
+        csrf_token = generate_csrf_token(csrf_secret)
         template = jinja_env.get_template("planning.html")
         rendered = template.render(
             data=plan_data,
@@ -619,29 +593,8 @@ def create_web_app(
 
     @app.post("/api/planning/approve")
     async def approve_planning_api(request: Request) -> Response:
-        """Approve proposed test scenarios with CSRF verification."""
+        """Approve proposed test scenarios after centralized request checks."""
         content_type = request.headers.get("content-type", "")
-        if "application/json" in content_type:
-            try:
-                body = await request.json()
-            except Exception:
-                body = {}
-        else:
-            raw_body = (await request.body()).decode("utf-8", errors="replace")
-            parsed = urllib.parse.parse_qs(raw_body)
-            body = {k: v[0] if v else "" for k, v in parsed.items()}
-
-        token = (
-            body.get("csrf_token")
-            or request.headers.get("x-csrf-token")
-            or request.headers.get("X-CSRF-Token")
-        )
-        if not verify_csrf_token(str(token) if token else None, cfg.csrf_secret):
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"error": "Invalid or missing CSRF token"},
-            )
-
         if (
             "text/html" in request.headers.get("accept", "")
             and "application/json" not in content_type
@@ -1301,4 +1254,11 @@ def create_web_app(
                 content={"error": redact_sensitive_text(str(exc))},
             )
 
+    app.add_middleware(
+        CsrfAuthMiddleware,
+        db_path=str(cfg.db_path),
+        csrf_secret=csrf_secret,
+        session_ttl=session_ttl,
+        cookie_secure=cookie_secure,
+    )
     return app

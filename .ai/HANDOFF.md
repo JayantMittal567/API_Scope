@@ -1,5 +1,26 @@
 # HANDOFF.md
 
+## Phase 2B-2B Targeted GPT Review Corrections — 2026-12-16
+
+- **State:** `REVIEW_GPT` — these corrections are complete; Phase 2B-2B remains unapproved pending GPT and AGY reviews.
+- **Middleware:** only `POST /login` selects login cookie/form CSRF and unconditional login-body buffering. Other unsafe methods at `/login` use authenticated session-bound CSRF; POST login flow, auth-before-CSRF order, origin checks, token formats, and 64 KiB limit are unchanged.
+- **Multipart resources:** temporary Starlette `Request` used for multipart inspection is retained and `close()` is awaited in `finally`, including parsing failures.
+- **Regression tests:** `test_put_login_uses_authenticated_session_csrf` dynamically registers `PUT /login`, rejects a valid login form token, and accepts a valid session token; `test_chunked_form_token_is_extracted_and_original_body_replayed` verifies chunked URL-encoded body token extraction and exact replay without a CSRF header.
+- **Verification via `.venv`:** `ruff check .` passed; `ruff format --check .` passed (212 files); `pytest tests -q` passed (895 passed, 0 warnings). Focused middleware suite: 15 passed.
+- **Files changed for this correction pass:** `src/apiscope/web/middleware.py`, `tests/integration/test_web_csrf_middleware.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Existing `.env.example` modification and all prior Phase 2B work are preserved.
+- **Git:** no staging, commit, push, reset, clean, or stash operations performed. Phase 2B-2C and 2B-3 remain deferred.
+
+## Current — Phase 2B-2B Centralized ASGI CSRF Middleware
+
+- **State:** `REVIEW_GPT` — implementation complete and awaiting GPT source review; not approved. After review, AGY performs the independent audit.
+- **Implemented files:** `src/apiscope/web/app.py`, `src/apiscope/web/security.py`, new `src/apiscope/web/middleware.py`, `tests/conftest.py`, `tests/integration/test_web_auth.py`, `tests/integration/test_web_csrf_middleware.py`, `tests/unit/test_web_csrf_unit.py`, and `tests/unit/test_web_professional_dashboard.py`. Existing Phase 2A/2B-1/2B-2A changes are preserved.
+- **Boundary:** pure ASGI middleware authenticates protected requests before CSRF validation. `GET`, `HEAD`, and `OPTIONS` skip CSRF; all other methods require validated Origin/Referer plus a session-bound token, except public `POST /login`, which verifies its signed pre-auth cookie/form pair. `/api/guided/run` and `/api/planning/approve` no longer perform legacy route-level CSRF checks. Existing auth/session semantics remain in place.
+- **Login and headers:** `GET /login` reuses a valid signed binding cookie, mints a form token, and sets HttpOnly, SameSite=Lax, `/login`, 1800-second cookie attributes; successful login clears it. The ASGI response path adds nosniff, frame denial, same-origin referrer policy, and no-store headers, including boundary-generated 401/403 responses and downloads.
+- **Body/origin handling:** URL-encoded and supported multipart forms can provide `csrf_token`; buffering is capped at 64 KiB and buffered ASGI events replay unchanged, including chunked bodies. JSON is not read when a token header is supplied. Unsupported bodies without a header reject; duplicate CSRF/Origin/Host values, control characters, malformed IP literals and cross-origin values reject. Scheme comes from ASGI, not forwarded headers.
+- **Verification via `.venv`:** Ruff passed; format check passed (212 files); focused auth/middleware suite 65 passed; full suite 893 passed, 0 warnings. Body-preservation, 413, auth ordering, login multi-tab, session binding, duplicate-header, origin, security-header and no-regression tests are included.
+- **Remaining 2B-2C work:** global dashboard form token/meta integration and general JavaScript fetch headers remain deferred. Phase 2B-3 mutation-safety is untouched. Do not declare Phase 2B-2B approved before review.
+- **Git:** no staging, commit, push, reset, clean, or stash operations were performed.
+
 - **Task:** Phase 2A — Final Evidence-Integrity Corrections (`feat/v1-phase-2a-dashboard-config`, baseline HEAD `7f7c096`)
 - **State:** `REVIEW_GPT`
 - **Active Owner:** `REVIEW_GPT`
@@ -95,3 +116,11 @@
 - Regression tests cover 16-space rejection, meaningful-space success, minimum length, direct factory fail-closed behavior, and both CLI bind cases.
 - Historical readiness contract now lists `runs`, `case_results`, `assertion_results`, and `web_sessions` as required tables.
 - Verification: Ruff passed; formatting passed (209 files); focused auth/CLI tests 32 passed; full suite 850 passed, 0 warnings. Pending final GPT review; no Phase 2B-1 approval declared.
+
+## Phase 2B-2A — CSRF Primitives and Configuration
+
+- **Implemented:** `resolve_csrf_secret()`; `generate_session_csrf_token()` / `verify_session_csrf_token()`; `generate_login_csrf_cookie()`, `verify_login_csrf_cookie()`, `generate_login_csrf_form_token()`, `generate_login_csrf_tokens()` (valid binding reuse), `verify_login_csrf_form_token()`; `validate_origin_referer()`.
+- CSRF signing key is resolved once per app. Missing/empty configuration creates a random 32-byte process-local key; explicit nonempty values must be at least 32 characters and not whitespace-only. `DashboardConfig.csrf_secret` is excluded from repr. Multi-worker deployments need an explicitly shared secret.
+- Session tokens bind to session SHA-256 identifiers; login cookie/form and authenticated-session tokens use distinct HMAC domains. Login binding lifetime is 30 minutes; session CSRF uses configured session TTL. Origin helper validates scheme/host/effective port, rejects malformed origins, and treats both absent headers as “continue token validation.”
+- Verification: Ruff passed; formatting passed (210 files); focused CSRF/web security tests 50 passed; full suite 879 passed, 0 warnings.
+- **Not implemented in this substep:** ASGI middleware, template/JS changes, universal enforcement and security headers. CSRF enforcement is not yet universal; these remain in 2B-2B/2B-2C. This substep is pending GPT source review.

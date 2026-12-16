@@ -168,12 +168,12 @@ def test_guided_analysis_page_renders_11_stages(tmp_path: Path) -> None:
 
 
 def test_guided_analysis_api_post_csrf_protection(tmp_path: Path) -> None:
-    """Verify POST /api/guided/run rejects requests with missing or invalid CSRF token."""
+    """Verify centralized CSRF rejects missing or invalid session tokens."""
     db_file = tmp_path / "guided_csrf.db"
     cfg = DashboardConfig(
         db_path=db_file,
         base_dir=Path.cwd(),
-        csrf_secret="secret-key-123",
+        csrf_secret="secret-key-123456789012345678901234567890",
     )
     app = create_web_app(cfg)
     client = TestClient(app)
@@ -182,6 +182,7 @@ def test_guided_analysis_api_post_csrf_protection(tmp_path: Path) -> None:
     resp_no_csrf = client.post(
         "/api/guided/run",
         json={"spec_path": "sample_app/openapi.yaml"},
+        headers={"X-CSRF-Token": ""},
     )
     assert resp_no_csrf.status_code == 403
     assert "CSRF" in resp_no_csrf.json()["error"]
@@ -190,6 +191,7 @@ def test_guided_analysis_api_post_csrf_protection(tmp_path: Path) -> None:
     resp_bad_csrf = client.post(
         "/api/guided/run",
         json={"spec_path": "sample_app/openapi.yaml", "csrf_token": "forged-token"},
+        headers={"X-CSRF-Token": "forged-token"},
     )
     assert resp_bad_csrf.status_code == 403
 
@@ -197,7 +199,7 @@ def test_guided_analysis_api_post_csrf_protection(tmp_path: Path) -> None:
 def test_guided_analysis_api_mutation_fence(tmp_path: Path) -> None:
     """Verify mutating requests are rejected without confirmed isolated environment."""
     db_file = tmp_path / "guided_fence.db"
-    secret = "fence-secret-key"
+    secret = "fence-secret-key-012345678901234567890"
     cfg = DashboardConfig(db_path=db_file, base_dir=Path.cwd(), csrf_secret=secret)
     app = create_web_app(cfg)
     client = TestClient(app)
@@ -252,7 +254,7 @@ def test_project_intelligence_page_renders_modules_and_endpoints(
 def test_test_planning_page_and_approval_flow(tmp_path: Path) -> None:
     """Verify Test Planning renders scenarios and allows CSRF-protected approval."""
     db_file = tmp_path / "planning.db"
-    secret = "plan-secret-key"
+    secret = "plan-secret-key-0123456789012345678901"
     cfg = DashboardConfig(db_path=db_file, base_dir=Path.cwd(), csrf_secret=secret)
     app = create_web_app(cfg)
     client = TestClient(app)
@@ -522,7 +524,7 @@ def test_sanitize_display_context_structures() -> None:
 def test_guided_run_error_handling(tmp_path: Path) -> None:
     """Test POST /api/guided/run handles missing spec, bad JSON, and form submissions."""
     db_file = tmp_path / "errors.db"
-    secret = "error-test-secret"
+    secret = "error-test-secret-012345678901234567"
     cfg = DashboardConfig(db_path=db_file, base_dir=tmp_path, csrf_secret=secret)
     app = create_web_app(cfg)
     client = TestClient(app)

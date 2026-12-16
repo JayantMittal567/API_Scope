@@ -23,8 +23,26 @@ from apiscope.web.auth import (
     token_hash,
     verify_password,
 )
+from apiscope.web.security import generate_session_csrf_token
+from tests.conftest import TEST_CSRF_SECRET
 
 PASSWORD = "test-password-long-enough"
+
+
+def _session_headers(token: str) -> dict[str, str]:
+    return {
+        "X-CSRF-Token": generate_session_csrf_token(TEST_CSRF_SECRET, token_hash(token))
+    }
+
+
+def _login(client: TestClient, password: str, **fields: str):
+    page = client.get("/login")
+    import re
+
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)
+    return client.post(
+        "/login", data={"password": password, "csrf_token": csrf, **fields}
+    )
 
 
 def test_login_session_and_logout_revoke(tmp_path: Path, monkeypatch) -> None:
@@ -36,11 +54,9 @@ def test_login_session_and_logout_revoke(tmp_path: Path, monkeypatch) -> None:
         assert client.get("/login").status_code == 200
         assert client.get("/api/trends").status_code == 401
         assert client.get("/").status_code == 303
-        bad = client.post("/login", data={"password": "incorrect password"})
+        bad = _login(client, "incorrect password")
         assert bad.status_code == 401
-        login = client.post(
-            "/login", data={"password": PASSWORD, "next": "//evil.test"}
-        )
+        login = _login(client, PASSWORD, next="//evil.test")
         assert login.status_code == 303
         assert login.headers["location"] == "/"
         token = client.cookies["apiscope_session"]
@@ -60,7 +76,9 @@ def test_login_session_and_logout_revoke(tmp_path: Path, monkeypatch) -> None:
         finally:
             manager.close()
         assert client.get("/").status_code == 200
-        assert client.post("/logout").status_code == 303
+        assert (
+            client.post("/logout", headers=_session_headers(token)).status_code == 303
+        )
         assert client.get("/api/trends").status_code == 401
 
 
@@ -82,7 +100,7 @@ def test_whitespace_password_rejected_and_meaningful_spaces_accepted(
     monkeypatch.setenv("APISCOPE_AUTH_PASSWORD", password)
     app = create_web_app(DashboardConfig(db_path=tmp_path / "meaningful-spaces.db"))
     with TestClient(app, follow_redirects=False) as client:
-        response = client.post("/login", data={"password": password})
+        response = _login(client, password)
     assert response.status_code == 303
 
 
@@ -154,8 +172,12 @@ def test_cookie_secure_accepts_explicit_boolean_forms(
     monkeypatch.setenv("APISCOPE_AUTH_PASSWORD", PASSWORD)
     monkeypatch.setenv("APISCOPE_COOKIE_SECURE", value)
     app = create_web_app(DashboardConfig(db_path=tmp_path / f"{value}.db"))
-    with TestClient(app, follow_redirects=False) as client:
-        response = client.post("/login", data={"password": PASSWORD})
+    with TestClient(
+        app,
+        follow_redirects=False,
+        base_url="https://testserver" if expected else "http://testserver",
+    ) as client:
+        response = _login(client, PASSWORD)
     assert ("; Secure" in response.headers["set-cookie"]) is expected
 
 
@@ -198,9 +220,9 @@ def test_session_fixation_replaced_raw_token_hash_only_and_cookie_attributes(
     db_path = tmp_path / "fixation.db"
     app = create_web_app(DashboardConfig(db_path=db_path))
     with TestClient(app, follow_redirects=False) as client:
-        first = client.post("/login", data={"password": PASSWORD})
+        first = _login(client, PASSWORD)
         old_token = client.cookies["apiscope_session"]
-        second = client.post("/login", data={"password": PASSWORD})
+        second = _login(client, PASSWORD)
         new_token = client.cookies["apiscope_session"]
         assert first.status_code == second.status_code == 303
         assert new_token != old_token
@@ -230,7 +252,7 @@ def test_session_storage_failures_fail_closed_and_do_not_leak_secrets(
     monkeypatch.setenv("APISCOPE_AUTH_PASSWORD", PASSWORD)
     app = create_web_app(DashboardConfig(db_path=tmp_path / "storage-failure.db"))
     with TestClient(app, follow_redirects=False) as client:
-        bad = client.post("/login", data={"password": PASSWORD + "wrong"})
+        bad = _login(client, PASSWORD + "wrong")
         assert bad.status_code == 401
         assert PASSWORD not in bad.text
         assert PASSWORD not in caplog.text
@@ -241,7 +263,7 @@ def test_session_storage_failures_fail_closed_and_do_not_leak_secrets(
                 sqlite3.OperationalError("disk error")
             ),
         )
-        failed_login = client.post("/login", data={"password": PASSWORD})
+        failed_login = _login(client, PASSWORD)
         assert failed_login.status_code == 503
         assert "set-cookie" not in failed_login.headers
         token = "forged-session-token"
@@ -265,7 +287,7 @@ def test_logout_storage_failure_does_not_claim_success(
     monkeypatch.setenv("APISCOPE_AUTH_PASSWORD", PASSWORD)
     app = create_web_app(DashboardConfig(db_path=tmp_path / "logout-failure.db"))
     with TestClient(app, follow_redirects=False) as client:
-        assert client.post("/login", data={"password": PASSWORD}).status_code == 303
+        assert _login(client, PASSWORD).status_code == 303
         monkeypatch.setattr(
             SessionRepository,
             "revoke",
@@ -273,7 +295,9 @@ def test_logout_storage_failure_does_not_claim_success(
                 sqlite3.OperationalError("storage unavailable")
             ),
         )
-        response = client.post("/logout")
+        response = client.post(
+            "/logout", headers=_session_headers(client.cookies["apiscope_session"])
+        )
         assert response.status_code == 503
         assert response.json() == {"error": "Session storage unavailable"}
         assert "location" not in response.headers
