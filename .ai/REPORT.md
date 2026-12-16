@@ -1,3 +1,15 @@
+## 2026-12-16 — Phase 1A CI Smoke Corrections
+- Files changed for this correction: `.github/workflows/ci.yml`, `.ai/REPORT.md`.
+- Exported `APISCOPE_HOST_PORT=18000` before both Compose starts; Compose maps loopback host 18000 to container 8000, while custom PORT=9090 remains unchanged.
+- Fixed SQLite sentinel insertion to supply all required `runs` columns; same project named volume is reused across recreation and sentinel is queried afterward.
+- Verified workflow/Compose syntax with `docker compose config -q`; temporary SQLite insert, close/reopen, and sentinel query passed.
+- Ruff passed; format check passed (204 files); focused healthz tests 20 passed. Docker runtime was not verified because the local Docker daemon is unavailable.
+## 2026-12-16 — Phase 1A Completion: Docker, Compose & CI
+- Files changed: `Dockerfile`, `compose.yaml`, `.github/workflows/ci.yml`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- Dockerfile: non-root UID/GID 10001, runtime `PORT` with verified `--db`, stdlib `/healthz` check; Compose uses one localhost-bound service and named SQLite volume.
+- CI implements image/config validation, fresh readiness and empty `/api/health`, UID/database checks, SQLite sentinel persistence across recreation, custom port, bounded shutdown, and failure diagnostics/cleanup; not run locally.
+- Verification: Ruff passed; format check passed (204 files); healthz focused tests 20 passed; full suite 742 passed in 55.77s.
+- Docker Compose config validation passed; Docker daemon unavailable (`docker info` engine pipe error), so local image build and runtime smoke remain unverified.
 # REPORT.md — Append-Only Execution Log (Newest on Top)
 
 ## 2026-12-16 — Phase 1A-prep Blocker Fix: Startup Database Initialization (`feat/v1-flagship-prep`)
@@ -19,3 +31,4 @@
 - Deleted unreferenced `test_out/` (added to `.gitignore`), `TASK_29_RELEASE_ENGINEERING_REPORT.md`, `examples/stockpile_env.yaml`, and 6 unreferenced files in `stockpile_tests/`; kept 13 referenced StockPile files.
 - Verified via `.venv`: `ruff check .` (passed), `ruff format --check .` (200 files formatted), `pytest tests -q` (722 passed in 52.68s, 0 warnings).
 - Next: Review and approve Step 1 implementation plan in `.ai/HANDOFF.md` (`State: PLAN_REVIEW`).
+
