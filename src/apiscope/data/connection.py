@@ -96,11 +96,12 @@ def create_connection(db_path: str | Path = "apiscope.db") -> sqlite3.Connection
         sqlite3.Error: If connection or PRAGMA execution fails.
     """
     path_str = str(db_path)
-    conn = sqlite3.connect(path_str)
+    conn = sqlite3.connect(path_str, timeout=5.0)
     conn.row_factory = sqlite3.Row
 
     # Enforce foreign key constraints
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
 
     # Enable WAL mode for file-based databases to improve concurrent read/write
     if path_str != ":memory:":

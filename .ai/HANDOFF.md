@@ -1,3 +1,35 @@
+## Phase 2C-1 Final GPT Review Correction — Persisted Decision Validation
+
+- `_from_row()` explicitly validates that persisted decisions are exactly `APPROVED` or `REVOKED`; malformed values raise `MalformedApprovalRecordError`.
+- `evaluate_plan()` handles that error at the single snapshot read, setting every AI proposal to `STORAGE_UNAVAILABLE` while preserving deterministic intrinsic decisions.
+- Added regression that corrupts a decision through a connection with `PRAGMA ignore_check_constraints=ON`; verifies all proposals fail closed, deterministic status remains intact, overlay does not approve AI proposals, and history rejects the row.
+- Verification via `.venv`: focused approval/planning/repository suite 54 passed; Ruff passed; formatting passed (217 files); full suite 960 passed in 130.27s.
+- Regenerated `%TEMP%\apiscope-phase2c1-review.zip` with complete baseline diff, changed/new files, Git status, and actual verification results; integrity passed. No staging, commit, push, reset, clean, or stash. Pending final GPT review and AGY confirmation.
+
+## Phase 2C-1 Final Audit Hardening — 2026-12-17
+
+- Repository deserialization requires nonempty, valid, timezone-aware `decided_at`; APPROVED requires valid timezone-aware `expires_at`; REVOKED requires SQL NULL expiry. Malformed rows raise `MalformedApprovalRecordError`; `get_history()` propagates it instead of returning partial records.
+- `evaluate_plan()` catches that specific malformed-record error only around the one list read and marks all AI proposals `STORAGE_UNAVAILABLE`, retaining deterministic intrinsic state. Service translates the dedicated no-current-decision revocation exception into `ApprovalError`.
+- Verification via `.venv`: approval/planning/repository focused tests 53 passed; Ruff check passed; format check passed (217 files); full suite 959 passed in 125.69s.
+- Review ZIP `%TEMP%\apiscope-phase2c1-review.zip` regenerated and integrity checked; contains full diff against `84e4915`, changed/new files, Git state and verification results.
+- No Stage 2C-2 implementation or Git history/worktree operations (stage/commit/push/reset/clean/stash). Phase 2C-1 awaits final GPT review and AGY confirmation.
+
+## Phase 2C-1 GPT Second Review Corrections — 2026-12-17
+
+- Plan hashing now removes only approval-derived summary keys (`approval_summary`, the source's actual key, and `by_approval`); other summary content remains fingerprinted.
+- `evaluate_plan()` reads current decisions once per plan and evaluates all AI proposals from that snapshot. A SQLite or OS read failure marks every AI proposal `STORAGE_UNAVAILABLE`; intrinsic deterministic approval status is evaluated independently.
+- Verification via `.venv`: focused approval/planning/repository suite 46 passed; Ruff passed; format check passed (217 files); full suite 952 passed in 137.98s.
+- Review ZIP regenerated at `%TEMP%\apiscope-phase2c1-review.zip`; includes complete diff from `84e4915`, all changed/new files, verification and Git state; archive integrity passed.
+- Stage 2C-2 is not implemented. No staging, commit, push, reset, clean, or stash operations. Stage 2C-1 remains pending GPT review and AGY audit.
+
+## Phase 2C-1 GPT Review Corrections — 2026-12-17
+
+- Intrinsic approval now follows `approval_status`; deterministic scenarios marked proposed stay proposed. Empty, duplicate, and unknown scenario IDs reject; boolean and out-of-range TTL values reject.
+- Injected datetimes and persisted timestamps must be timezone-aware. Service/repository do not mutate caller-owned records; persisted IDs are preserved and returned from SQLite. Replacement and revocation batches stay atomic and insert before supersession links.
+- Added tests for approval state mismatches, contract fingerprint changes and invalid paths, plan identity load/save, timezone rules, rollback injection, read/write failures, and concurrent file-backed operations.
+- Verification via `.venv`: focused approval/planning/repository tests 42 passed; Ruff check passed; Ruff format check passed (217 files); full suite 948 passed in 93.79s.
+- Stage 2C-2 remains outstanding. Stage 2C-1 awaits GPT source review and AGY independent audit. No staging, commit, push, reset, clean, or stash operations performed.
+
 # HANDOFF.md
 
 ## Current — Phase 2B-3 Stage B Web Mutation Authorization
@@ -158,3 +190,11 @@
 - Session tokens bind to session SHA-256 identifiers; login cookie/form and authenticated-session tokens use distinct HMAC domains. Login binding lifetime is 30 minutes; session CSRF uses configured session TTL. Origin helper validates scheme/host/effective port, rejects malformed origins, and treats both absent headers as “continue token validation.”
 - Verification: Ruff passed; formatting passed (210 files); focused CSRF/web security tests 50 passed; full suite 879 passed, 0 warnings.
 - **Not implemented in this substep:** ASGI middleware, template/JS changes, universal enforcement and security headers. CSRF enforcement is not yet universal; these remain in 2B-2B/2B-2C. This substep is pending GPT source review.
+# Current — Phase 2C-1 SQLite Persistence & Planning Approval Service
+
+- **Preflight:** branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `84e4915f76f71f8dcbdb5a5a6f70333bbef936e4`, clean worktree before edits.
+- **Implementation:** Added `planning_approvals` schema/indexes/readiness, SQLite timeout and typed repository; approvals/revocations use `BEGIN IMMEDIATE`, preserve history, and update supersession links after inserting the replacement row. New generated plans use `plan_<uuid4 hex>`.
+- **Service:** Canonical SHA-256 fingerprints include contract bytes; `contract_ref` is populated from input spec/report path in `TestPlanningService`, so it is resolved from the configured workspace root (default current working directory) via `validate_safe_path`. Missing/unsafe files fail closed. AI proposals only become approved through a matching, unexpired SQLite decision; deterministic scenarios retain their model status. Approval API uses hashed session identity input.
+- **Verification:** `.\.venv\Scripts\python.exe -m ruff check .` passed; `.\.venv\Scripts\python.exe -m ruff format --check .` passed (217 files); `.\.venv\Scripts\python.exe -m pytest tests -q` passed (948 passed in 80.89s). Focused approval/planning/repository tests: 41 passed. Review ZIP: `%TEMP%\apiscope-phase2c1-review.zip` (integrity verified).
+- **Remaining:** Stage 2C-2 web approval/revocation endpoints, dashboard/data-loader integration, workflow/compiler/fixture integration, and CLI integration are intentionally not implemented. Tests now cover validation, timezones, approval states, contract changes/invalid references, UUID identity preservation, transaction rollback injection, storage errors, concurrent writers, and supersession history. Gaps remain around exhaustive multi-process contention and filesystem-specific symlink cases.
+- **Git:** No staging, commit, push, reset, clean, or stash operations performed. Stage 2C-1 awaits GPT source review and AGY audit.

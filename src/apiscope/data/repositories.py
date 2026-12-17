@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,7 @@ from apiscope.reports.models import TrendPoint, TrendSummary
 MAX_HISTORY_LIMIT: int = 500
 
 REQUIRED_TABLES: frozenset[str] = frozenset(
-    {"runs", "case_results", "assertion_results", "web_sessions"}
+    {"runs", "case_results", "assertion_results", "web_sessions", "planning_approvals"}
 )
 
 
@@ -150,6 +151,239 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS web_sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
     )
+    conn.execute("""CREATE TABLE IF NOT EXISTS planning_approvals (
+        approval_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, scenario_id TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK (decision IN ('APPROVED','REVOKED')),
+        is_current INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0,1)),
+        plan_hash TEXT NOT NULL, scenario_hash TEXT NOT NULL, contract_hash TEXT,
+        plan_ref TEXT NOT NULL, actor_session_id TEXT NOT NULL, reason TEXT,
+        decided_at TEXT NOT NULL, expires_at TEXT, superseded_by TEXT, superseded_at TEXT,
+        CHECK ((decision='APPROVED' AND expires_at IS NOT NULL) OR
+               (decision='REVOKED' AND expires_at IS NULL)),
+        FOREIGN KEY (superseded_by) REFERENCES planning_approvals(approval_id)
+    )""")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_planning_approvals_current_unique ON planning_approvals(plan_id,scenario_id) WHERE is_current=1"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_approvals_plan_current ON planning_approvals(plan_id,is_current)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_approvals_history ON planning_approvals(plan_id,scenario_id,decided_at DESC)"
+    )
+
+
+@dataclass
+class PlanningApprovalRecord:
+    approval_id: str
+    plan_id: str
+    scenario_id: str
+    decision: str
+    is_current: bool
+    plan_hash: str
+    scenario_hash: str
+    contract_hash: str | None
+    plan_ref: str
+    actor_session_id: str
+    reason: str | None
+    decided_at: datetime
+    expires_at: datetime | None
+    superseded_by: str | None = None
+    superseded_at: datetime | None = None
+
+
+class MalformedApprovalRecordError(ValueError):
+    """A persisted planning approval violates its timestamp invariants."""
+
+
+class ApprovalNotFoundError(ValueError):
+    """A revocation was requested for a scenario without a current decision."""
+
+
+class PlanningApprovalRepository:
+    """SQLite persistence for planning approval decisions."""
+
+    def __init__(self, db_manager: DatabaseManager) -> None:
+        self.db_manager = db_manager
+        with db_manager.connection() as conn:
+            initialize_schema(conn)
+
+    @staticmethod
+    def _from_row(row: sqlite3.Row) -> PlanningApprovalRecord:
+        def dt(
+            value: str | None, field: str, required: bool = False
+        ) -> datetime | None:
+            if value is None:
+                if required:
+                    raise MalformedApprovalRecordError(
+                        f"Stored approval {field} is missing"
+                    )
+                return None
+            if not value:
+                raise MalformedApprovalRecordError(f"Stored approval {field} is empty")
+            try:
+                parsed = datetime.fromisoformat(value)
+            except ValueError as exc:
+                raise MalformedApprovalRecordError(
+                    f"Stored approval {field} is invalid"
+                ) from exc
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise MalformedApprovalRecordError(
+                    f"Stored approval {field} is not timezone-aware"
+                )
+            return parsed
+
+        decision = row["decision"]
+        if decision not in {"APPROVED", "REVOKED"}:
+            raise MalformedApprovalRecordError("Stored approval decision is invalid")
+        expires_at = row["expires_at"]
+        if decision == "APPROVED" and not expires_at:
+            raise MalformedApprovalRecordError(
+                "Stored approved decision is missing expires_at"
+            )
+        if decision == "REVOKED" and expires_at is not None:
+            raise MalformedApprovalRecordError(
+                "Stored revoked decision must not have expires_at"
+            )
+
+        return PlanningApprovalRecord(
+            row["approval_id"],
+            row["plan_id"],
+            row["scenario_id"],
+            decision,
+            bool(row["is_current"]),
+            row["plan_hash"],
+            row["scenario_hash"],
+            row["contract_hash"],
+            row["plan_ref"],
+            row["actor_session_id"],
+            row["reason"],
+            dt(row["decided_at"], "decided_at", required=True),
+            dt(expires_at, "expires_at", required=decision == "APPROVED"),
+            row["superseded_by"],
+            dt(row["superseded_at"], "superseded_at"),
+        )
+
+    def _write(
+        self, records: list[PlanningApprovalRecord]
+    ) -> list[PlanningApprovalRecord]:
+        with self.db_manager.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            result = []
+            for record in records:
+                for timestamp in (record.decided_at, record.expires_at):
+                    if timestamp is not None and (
+                        timestamp.tzinfo is None or timestamp.utcoffset() is None
+                    ):
+                        raise ValueError("Approval timestamps must be timezone-aware")
+                if not record.approval_id:
+                    raise ValueError("Approval ID is required")
+                old = conn.execute(
+                    "SELECT approval_id FROM planning_approvals WHERE plan_id=? AND scenario_id=? AND is_current=1",
+                    (record.plan_id, record.scenario_id),
+                ).fetchone()
+                if record.decision == "REVOKED" and old is None:
+                    raise ApprovalNotFoundError(
+                        "scenario has no current approval to revoke"
+                    )
+                if record.decision == "REVOKED" and old:
+                    current = conn.execute(
+                        "SELECT decision FROM planning_approvals WHERE approval_id=?",
+                        (old[0],),
+                    ).fetchone()
+                    if current[0] == "REVOKED":
+                        result.append(
+                            self._from_row(
+                                conn.execute(
+                                    "SELECT * FROM planning_approvals WHERE approval_id=?",
+                                    (old[0],),
+                                ).fetchone()
+                            )
+                        )
+                        continue
+                conn.execute(
+                    "INSERT INTO planning_approvals(approval_id,plan_id,scenario_id,decision,is_current,plan_hash,scenario_hash,contract_hash,plan_ref,actor_session_id,reason,decided_at,expires_at) VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?)",
+                    (
+                        record.approval_id,
+                        record.plan_id,
+                        record.scenario_id,
+                        record.decision,
+                        record.plan_hash,
+                        record.scenario_hash,
+                        record.contract_hash,
+                        record.plan_ref,
+                        record.actor_session_id,
+                        record.reason,
+                        record.decided_at.astimezone(UTC).isoformat(),
+                        record.expires_at.astimezone(UTC).isoformat()
+                        if record.expires_at
+                        else None,
+                    ),
+                )
+                if old:
+                    conn.execute(
+                        "UPDATE planning_approvals SET is_current=0,superseded_by=?,superseded_at=? WHERE approval_id=?",
+                        (
+                            record.approval_id,
+                            record.decided_at.astimezone(UTC).isoformat(),
+                            old[0],
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE planning_approvals SET is_current=1 WHERE approval_id=?",
+                    (record.approval_id,),
+                )
+                row = conn.execute(
+                    "SELECT * FROM planning_approvals WHERE approval_id=?",
+                    (record.approval_id,),
+                ).fetchone()
+                result.append(self._from_row(row))
+            return result
+
+    def approve_scenario(
+        self, record: PlanningApprovalRecord
+    ) -> PlanningApprovalRecord:
+        return self._write([record])[0]
+
+    def approve_scenarios_batch(
+        self, records: list[PlanningApprovalRecord]
+    ) -> list[PlanningApprovalRecord]:
+        return self._write(records)
+
+    def revoke_scenario(self, record: PlanningApprovalRecord) -> PlanningApprovalRecord:
+        return self._write([replace(record, decision="REVOKED", expires_at=None)])[0]
+
+    def get_current(
+        self, plan_id: str, scenario_id: str
+    ) -> PlanningApprovalRecord | None:
+        with self.db_manager.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM planning_approvals WHERE plan_id=? AND scenario_id=? AND is_current=1",
+                (plan_id, scenario_id),
+            ).fetchone()
+            return self._from_row(row) if row else None
+
+    def list_current_for_plan(self, plan_id: str) -> list[PlanningApprovalRecord]:
+        with self.db_manager.connection() as conn:
+            return [
+                self._from_row(r)
+                for r in conn.execute(
+                    "SELECT * FROM planning_approvals WHERE plan_id=? AND is_current=1",
+                    (plan_id,),
+                )
+            ]
+
+    def get_history(
+        self, plan_id: str, scenario_id: str | None = None
+    ) -> list[PlanningApprovalRecord]:
+        with self.db_manager.connection() as conn:
+            query = "SELECT * FROM planning_approvals WHERE plan_id=?"
+            args: tuple[Any, ...] = (plan_id,)
+            if scenario_id is not None:
+                query += " AND scenario_id=?"
+                args += (scenario_id,)
+            query += " ORDER BY decided_at DESC"
+            return [self._from_row(r) for r in conn.execute(query, args)]
 
 
 class SessionRepository:

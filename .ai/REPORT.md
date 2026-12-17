@@ -1,3 +1,31 @@
+# 2026-12-17 — Phase 2C-1 Invalid Decision Hardening
+- `PlanningApprovalRepository._from_row()` now accepts only APPROVED/REVOKED and raises `MalformedApprovalRecordError` for any corrupted persisted decision.
+- The existing single-snapshot evaluation maps malformed decisions to STORAGE_UNAVAILABLE for all AI proposals and preserves deterministic intrinsic statuses.
+- Added a direct SQLite corruption regression with check constraints disabled, verifying no AI promotion and intact deterministic status.
+- Verification via `.venv`: focused approval/planning/repository tests 54 passed; Ruff check and format check passed (217 files); full suite 960 passed in 130.27s.
+- Files: repositories.py, test_planning_approval.py, HANDOFF.md, REPORT.md. Stage 2C-2 untouched; pending final GPT review and AGY confirmation.
+
+# 2026-12-17 — Phase 2C-1 Final Audit Hardening
+- Repository row decoding now rejects missing, empty, malformed, or timezone-naive required timestamps and enforces approval/revocation expiry invariants.
+- Approval evaluation maps malformed persisted records to STORAGE_UNAVAILABLE for every AI proposal from the failed snapshot while preserving deterministic intrinsic states; never-approved revocation maps to ApprovalError.
+- Added direct-SQL corruption regressions for decided_at/expires_at, complete history rejection, fail-closed overlays, and revocation error consistency.
+- Verification via `.venv`: focused approval/planning/repository tests 53 passed; Ruff check and format check passed (217 files); full suite 959 passed in 125.69s.
+- Files: repositories.py, approval_service.py, test_planning_approval.py, HANDOFF.md, REPORT.md. No Stage 2C-2 work; pending final GPT review and AGY confirmation.
+
+# 2026-12-17 — Phase 2C-1 GPT Review: Fingerprint and Snapshot Fixes
+- Excluded approval-derived `approval_summary` and `by_approval` aggregates from effective plan hashing while preserving meaningful summary fields.
+- Changed approval evaluation to one `list_current_for_plan()` snapshot; SQLite/OS read failures now mark every AI proposal unavailable while deterministic intrinsic status remains intact.
+- Added regressions for realistic generated summaries, meaningful edits, one-read behavior, total fail-closed snapshots, and approved/stale/expired/revoked states.
+- Verification via `.venv`: focused tests 46 passed; Ruff check passed; Ruff format check passed (217 files); full suite 952 passed in 137.98s.
+- Files: approval_service.py, test_planning_approval.py, REPORT.md, HANDOFF.md. Stage 2C-2 remains out of scope; awaiting GPT review and AGY audit.
+
+# 2026-12-17 — Phase 2C-1 GPT Review Corrections
+- Corrected intrinsic approval evaluation, nonempty/unique/known ID validation, strict TTL checks, and timezone-aware timestamp validation.
+- Approval records are no longer mutated; repository writes preserve supplied UUIDs, return persisted rows, and keep insert-before-supersede ordering under immediate transactions.
+- Expanded tests for stale/missing/expired states, deterministic status, contract changes and unsafe paths, rollback injection, database failures, concurrency, and plan identity.
+- Verification via `.venv`: focused approval/planning/repository tests passed (42); Ruff check and format check passed; full suite passed (948 in 93.79s). Stage 2C-2 remains unimplemented.
+- Files: approval_service.py, repositories.py, test_planning_approval.py, HANDOFF.md, REPORT.md. Awaiting GPT review and AGY audit.
+
 ## 2026-12-16 — Phase 2B-3 Stage B Web Mutation Authorization
 - Added FastAPI-independent `authorize_execution_policy`; web authorization is read-only by default, requires server opt-in plus isolated-environment confirmation for ordinary mutations, and denies production aliases/metadata.
 - Added strict request flags/extra-field rejection, loaded YAML `is_production` metadata (default false for legacy YAML), explicit `safety_policy` propagation, and `serve --allow-mutation` (default off); destructive/unknown requests stay blocked and guided remains preview-only.
@@ -144,3 +172,8 @@
 - Deleted unreferenced `test_out/` (added to `.gitignore`), `TASK_29_RELEASE_ENGINEERING_REPORT.md`, `examples/stockpile_env.yaml`, and 6 unreferenced files in `stockpile_tests/`; kept 13 referenced StockPile files.
 - Verified via `.venv`: `ruff check .` (passed), `ruff format --check .` (200 files formatted), `pytest tests -q` (722 passed in 52.68s, 0 warnings).
 - Next: Review and approve Step 1 implementation plan in `.ai/HANDOFF.md` (`State: PLAN_REVIEW`).
+# 2026-12-17 — Phase 2C-1 SQLite Planning Approvals
+- Added SQLite planning approval schema, indexes/readiness inclusion, 5-second connection busy timeout, typed repository with immediate replacement transactions, and UUID4 plan IDs.
+- Added canonical SHA-256 plan/scenario/contract fingerprints and SQLite-backed approval service with expiration, revocation, pseudonymous actors, stale checks, fail-closed AI proposal overlays, and safe contract path resolution.
+- Added `tests/unit/test_planning_approval.py`. Verification via `.venv`: `ruff check .` passed; `ruff format --check .` passed (217 files); `pytest tests -q` passed (938 passed, 0 warnings). Stage 2C-2 web/dashboard/workflow integration remains outstanding; contract references are interpreted as workspace-root relative paths (absolute in-root paths are accepted).
+- Files: connection.py, repositories.py, planning/service.py, new planning/approval_service.py, new test_planning_approval.py, REPORT.md, HANDOFF.md.
