@@ -266,13 +266,12 @@ def test_test_planning_page_and_approval_flow(tmp_path: Path) -> None:
         resp_unauth = unauthenticated_client.post("/api/planning/approve", json={})
     assert resp_unauth.status_code == 401
 
-    # 3. Approve with valid CSRF token
+    # 3. A validly authenticated request without an active plan is rejected.
     resp_approve = client.post(
         "/api/planning/approve",
         json={},
     )
-    assert resp_approve.status_code == 200
-    assert resp_approve.json()["status"] == "success"
+    assert resp_approve.status_code == 422
 
 
 # ---------------------------------------------------------------------------

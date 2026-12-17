@@ -169,6 +169,8 @@ def test_guided_run_remains_preview_only_even_when_mutation_is_authorized(
     assert len(seen) == 1
     assert seen[0].execute is False
     assert seen[0].preview_only is True
+    assert seen[0].approval_workspace_root == cfg.base_dir
+    assert seen[0].approval_workspace_root == cfg.base_dir
 
 
 def test_guided_run_rejects_unexpected_fields(tmp_path: Path) -> None:

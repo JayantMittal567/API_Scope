@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -38,8 +39,11 @@ from apiscope.core.logging_config import get_logger
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
 from apiscope.core.safety import ExecutionMode, ExecutionSafetyPolicy
+from apiscope.data.connection import DatabaseManager
+from apiscope.data.repositories import PlanningApprovalRepository
 from apiscope.definitions.collection import TestCollection
 from apiscope.definitions.environment import Environment
+from apiscope.definitions.models import DefinitionStatus
 from apiscope.execution.models import WorkflowExecutionResult
 from apiscope.execution.service import WorkflowExecutionService
 from apiscope.fixtures.models import FixturePreparationReport
@@ -59,6 +63,7 @@ from apiscope.orchestration.models import (
     WorkflowManifest,
     WorkflowStage,
 )
+from apiscope.planning.approval_service import ApprovalError, PlanningApprovalService
 from apiscope.planning.cache import PlanningCache
 from apiscope.planning.models import ScenarioOrigin, TestPlan
 from apiscope.planning.service import TestPlanningService
@@ -178,6 +183,8 @@ class GuidedWorkflowService:
         canonical_contract: CanonicalContract | None = None
         parsed_spec: OpenAPISpec | None = None
         test_plan: TestPlan | None = None
+        approved_plan: TestPlan | None = None
+        approval_states: dict[str, Any] = {}
         compiled_collection: TestCollection | None = None
         compilation_report: CompilationReport | None = None
         prepared_collection: TestCollection | None = None
@@ -403,6 +410,44 @@ class GuidedWorkflowService:
             )
             manifest.artifact_manifest[stg.value] = p_file.name
 
+            approved_plan = TestPlan.from_dict(test_plan.to_dict())
+            # Never trust a serialized AI approval, even if fingerprinting or
+            # storage access fails before the persistent overlay is applied.
+            for scenario in approved_plan.scenarios:
+                if scenario.origin == ScenarioOrigin.AI_PROPOSED:
+                    scenario.approval_status = DefinitionStatus.PROPOSED
+            if options.approval_db_path:
+                approval_manager = None
+                try:
+                    approval_manager = DatabaseManager(options.approval_db_path)
+                    approval_service = PlanningApprovalService(
+                        PlanningApprovalRepository(approval_manager),
+                        Path(options.approval_workspace_root or Path.cwd()).resolve(),
+                    )
+                    approval_states = approval_service.evaluate_plan(test_plan)
+                except (ApprovalError, OSError, sqlite3.Error):
+                    approval_states = {
+                        scenario.scenario_id: "STORAGE_UNAVAILABLE"
+                        for scenario in test_plan.scenarios
+                        if scenario.origin == ScenarioOrigin.AI_PROPOSED
+                    }
+                finally:
+                    if approval_manager is not None:
+                        approval_manager.close()
+            else:
+                approval_states = {
+                    scenario.scenario_id: "PROPOSED"
+                    for scenario in test_plan.scenarios
+                    if scenario.origin == ScenarioOrigin.AI_PROPOSED
+                }
+            for scenario in approved_plan.scenarios:
+                if scenario.origin == ScenarioOrigin.AI_PROPOSED:
+                    scenario.approval_status = (
+                        DefinitionStatus.APPROVED
+                        if approval_states.get(scenario.scenario_id) == "APPROVED"
+                        else DefinitionStatus.PROPOSED
+                    )
+
             det_count = sum(
                 1
                 for s in test_plan.scenarios
@@ -414,12 +459,28 @@ class GuidedWorkflowService:
             needs_review_count = sum(
                 1
                 for s in test_plan.scenarios
-                if s.approval_status.value.upper() in ("PROPOSED", "UNVERIFIED")
+                if approval_states.get(s.scenario_id, s.approval_status.value.upper())
+                != "APPROVED"
             )
 
-            if ai_count > 0:
+            ai_needs_review_count = sum(
+                1
+                for scenario in test_plan.scenarios
+                if scenario.origin == ScenarioOrigin.AI_PROPOSED
+                and approval_states.get(
+                    scenario.scenario_id, scenario.approval_status.value.upper()
+                )
+                != "APPROVED"
+            )
+            if ai_needs_review_count:
                 stg_warns.append(
-                    f"{ai_count} AI proposed scenario(s) require human review before authorized execution"
+                    f"{ai_needs_review_count} AI proposed scenario(s) require human review before authorized execution"
+                )
+            if any(
+                state == "STORAGE_UNAVAILABLE" for state in approval_states.values()
+            ):
+                stg_warns.append(
+                    "Planning approval storage is unavailable; AI proposals remain blocked"
                 )
 
             stg_status = (
@@ -444,6 +505,8 @@ class GuidedWorkflowService:
                     "deterministic_count": det_count,
                     "ai_count": ai_count,
                     "needs_review_count": needs_review_count,
+                    "approval_states": approval_states,
+                    "approval_storage_configured": bool(options.approval_db_path),
                 },
             )
         except Exception as err:
@@ -475,7 +538,7 @@ class GuidedWorkflowService:
                 contract=canonical_contract
             )
             compiled_collection, compilation_report = compiler.compile_plan(
-                plan=test_plan,
+                plan=approved_plan or test_plan,
                 spec_path=spec_path,
                 include_proposed=False,
             )
@@ -549,7 +612,7 @@ class GuidedWorkflowService:
                 contract=canonical_contract
             )
             prepared_collection, fixture_report = fixture_svc.prepare_tests(
-                plan=test_plan,
+                plan=approved_plan or test_plan,
                 spec_path=spec_path,
                 fixture_file=options.fixture_file,
                 static_fixtures=options.static_fixtures,

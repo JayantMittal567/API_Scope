@@ -22,6 +22,7 @@ from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.repositories import RunRepository
 from apiscope.generators.openapi_importer import load_openapi_spec
 from apiscope.orchestration.models import StageStatus, WorkflowStage
+from apiscope.planning.models import ScenarioOrigin, TestPlan
 from apiscope.trust.models import DiagnosticVerdict
 from apiscope.web.security import sanitize_display_context, validate_artifact_filename
 
@@ -82,6 +83,19 @@ def _first_existing_artifact(names: list[str], search_dirs: list[Path]) -> Path 
         if found is not None and found.is_file():
             return found
     return None
+
+
+def resolve_planning_plan_path(
+    cfg_base_dir: Path,
+    cfg_output_dir: Path | None,
+    cfg_spec_path: Path | None,
+) -> Path | None:
+    """Resolve the active plan using the dashboard's normal artifact search order."""
+    search_dirs = _get_search_directories(cfg_output_dir, cfg_base_dir, cfg_spec_path)
+    return _first_existing_artifact(
+        _artifact_names("test_plan.json", "stockpile_test_plan.json", cfg_spec_path),
+        search_dirs,
+    )
 
 
 def _dispatch_evidence_state(case: CaseResult) -> str:
@@ -840,10 +854,11 @@ def get_planning_data(
     if plan_file and plan_file.is_file():
         try:
             data = json.loads(plan_file.read_text(encoding="utf-8"))
-            plan_id = data.get("plan_id", "")
-            title = data.get("title", title)
+            plan = TestPlan.from_dict(data)
+            plan_id = plan.plan_id
+            title = plan.title
 
-            raw_summary = data.get("summary")
+            raw_summary = plan.summary
             if isinstance(raw_summary, dict):
                 summary.update(raw_summary)
             for nested_key in (
@@ -855,27 +870,28 @@ def get_planning_data(
                 if not isinstance(summary.get(nested_key), dict):
                     summary[nested_key] = dict(default_summary[nested_key])
 
-            missing_prerequisites = data.get("missing_prerequisites", []) or []
+            missing_prerequisites = plan.missing_prerequisites
 
-            raw_scenarios = data.get("scenarios", []) or []
-            for sc in raw_scenarios[:100]:  # Cap display at 100 scenarios for UX
-                if not isinstance(sc, dict):
-                    continue
+            for sc in plan.scenarios[:100]:  # Cap display at 100 scenarios for UX
                 scenarios.append(
                     {
-                        "scenario_id": sc.get("scenario_id", ""),
-                        "name": sc.get("name", ""),
-                        "operation_id": sc.get("operation_id", ""),
-                        "category": sc.get("category", ""),
-                        "priority": sc.get("priority", "MEDIUM"),
-                        "origin": sc.get("origin", "DETERMINISTIC"),
-                        "status": "APPROVED" if sc.get("approved") else "PROPOSED",
-                        "oracle_provenance": sc.get(
-                            "oracle_provenance", "EXPLICIT_CONTRACT"
+                        "scenario_id": sc.scenario_id,
+                        "name": sc.title,
+                        "title": sc.title,
+                        "operation_id": ", ".join(sc.target_endpoints),
+                        "category": sc.category.value,
+                        "priority": sc.priority.value,
+                        "origin": sc.origin.value,
+                        "status": (
+                            "PROPOSED"
+                            if sc.origin == ScenarioOrigin.AI_PROPOSED
+                            else sc.approval_status.value.upper()
                         ),
-                        "fixtures": sc.get("required_fixtures", []) or [],
-                        "unsupported_assumptions": sc.get("unsupported_assumptions", [])
-                        or [],
+                        "oracle_provenance": (
+                            sc.steps[0].oracle_type.value if sc.steps else "UNKNOWN"
+                        ),
+                        "fixtures": list(sc.test_data_requirements),
+                        "unsupported_assumptions": list(sc.missing_dependencies),
                     }
                 )
             has_plan = True
@@ -898,6 +914,9 @@ def get_planning_data(
             "approved_count": approval_summary.get("approved", 0),
             "proposed_count": approval_summary.get("proposed", 0),
             "has_plan": has_plan,
+            "approvable_count": 0,
+            "storage_available": True,
+            "expected_plan_hash": "",
             "data_state": state,
             "empty_message": _empty_message(
                 state,

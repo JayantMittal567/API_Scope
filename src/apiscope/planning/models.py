@@ -234,7 +234,7 @@ class TestScenario:
 
         return cls(
             scenario_id=str(data.get("scenario_id", "")),
-            title=str(data.get("title", "")),
+            title=str(data.get("title", data.get("name", ""))),
             description=str(data.get("description", "")),
             category=cat,
             priority=prio,

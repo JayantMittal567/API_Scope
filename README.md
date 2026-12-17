@@ -91,6 +91,12 @@ starting the server with `--allow-mutation` and confirming an isolated environme
 in the request. Production environments remain blocked, and destructive or unknown
 operations stay blocked through the dashboard. Guided runs remain preview-only.
 
+Planning approvals use the dashboard's `.apiscope/history.db` by default. CLI
+`compile-plan`, `prepare-tests`, and `guided` reuse that database when it exists;
+otherwise AI proposals remain blocked. Set `APISCOPE_DB_PATH` to select a shared
+database explicitly. If the dashboard was started with a custom `serve --db` path,
+set `APISCOPE_DB_PATH` to that same path for separate CLI invocations.
+
 ### 4.3 Independent Defect-Detection Benchmark (Task 28 Reproduction)
 
 Reproduce the independent 32-case defect-detection accuracy evaluation:

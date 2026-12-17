@@ -70,7 +70,14 @@ def _app(tmp_path: Path, *, proposed_plan: bool = False):
                         "scenarios_by_origin": {"DETERMINISTIC": 1},
                         "approval_summary": {"approved": 0, "proposed": 1},
                     },
-                    "scenarios": [{"scenario_id": "scenario-1", "name": "Review"}],
+                    "scenarios": [
+                        {
+                            "scenario_id": "scenario-1",
+                            "title": "Review",
+                            "origin": "AI_PROPOSED",
+                            "approval_status": "PROPOSED",
+                        }
+                    ],
                 }
             ),
             encoding="utf-8",
@@ -207,7 +214,10 @@ def test_state_changing_forms_have_tokens_and_extracted_tokens_work(
         approval_token = approval["fields"]["csrf_token"]
         approved = raw.post(
             "/api/planning/approve",
-            data={"csrf_token": approval_token},
+            data={
+                **approval["fields"],
+                "csrf_token": approval_token,
+            },
             headers={"accept": "text/html"},
             follow_redirects=False,
         )

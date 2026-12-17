@@ -20,9 +20,18 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import FastAPI, Query, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+)
 
 from apiscope.analysis.health_models import ModuleHealthReport
 from apiscope.analysis.health_service import HealthService
@@ -50,6 +59,8 @@ from apiscope.core.run_service import RunService
 from apiscope.core.safety import authorize_execution_policy
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
+    MalformedApprovalRecordError,
+    PlanningApprovalRepository,
     RunRepository,
     SessionRepository,
     check_database_readiness,
@@ -66,6 +77,13 @@ from apiscope.generators.ai_generator import AiGeneratorService, LLMConfig
 from apiscope.generators.openapi_importer import OpenAPISpec, load_openapi_spec
 from apiscope.orchestration.models import GuidedWorkflowOptions
 from apiscope.orchestration.service import GuidedWorkflowService
+from apiscope.planning.approval_service import (
+    ApprovalError,
+    ApprovalStorageError,
+    PlanningApprovalService,
+    StalePlanError,
+)
+from apiscope.planning.service import TestPlanningService
 from apiscope.reports.report_service import ReportFormat, ReportService
 from apiscope.web.auth import (
     SESSION_COOKIE,
@@ -83,6 +101,7 @@ from apiscope.web.data_loader import (
     get_overview_data,
     get_planning_data,
     get_trust_data,
+    resolve_planning_plan_path,
 )
 from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
@@ -155,6 +174,32 @@ class ApproveSuiteRequest(BaseModel):
     suite_path: str
     output_path: str | None = None
 
+    __test__ = False
+
+
+class PlanningDecisionRequest(BaseModel):
+    expected_plan_hash: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    scenario_ids: list[StrictStr] = Field(min_length=1, max_length=100)
+    reason: StrictStr | None = Field(default=None, max_length=500)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("scenario_ids")
+    @classmethod
+    def validate_scenario_ids(cls, value: list[str]) -> list[str]:
+        if any(not item for item in value) or len(set(value)) != len(value):
+            raise ValueError("scenario_ids must be non-empty and unique")
+        return value
+
+    __test__ = False
+
+
+class PlanningApprovalRequest(PlanningDecisionRequest):
+    ttl_days: StrictInt = Field(default=7, ge=1, le=30)
+    __test__ = False
+
+
+class PlanningRevocationRequest(PlanningDecisionRequest):
     __test__ = False
 
 
@@ -297,6 +342,142 @@ def create_web_app(
         }
         rendered = jinja_env.get_template(template_name).render(**render_context)
         return HTMLResponse(content=rendered, status_code=status_code)
+
+    def resolve_active_plan() -> tuple[Path, Any, PlanningApprovalService, str, dict]:
+        plan_path = resolve_planning_plan_path(
+            cfg.base_dir, cfg.output_dir, cfg.spec_path
+        )
+        if plan_path is None:
+            raise FileNotFoundError("No active plan")
+        safe_plan = plan_path.resolve()
+        safe_plan = validate_safe_path(safe_plan.parent, safe_plan.name)
+        plan = TestPlanningService().load_plan(safe_plan)
+        workspace_root = cfg.base_dir.resolve()
+        manager = DatabaseManager(cfg.db_path)
+        try:
+            repository = PlanningApprovalRepository(manager)
+            approval_service = PlanningApprovalService(repository, workspace_root)
+            expected_hash, _ = approval_service.fingerprint(plan)
+            states = approval_service.evaluate_plan(plan)
+        finally:
+            manager.close()
+        return safe_plan, plan, approval_service, expected_hash, states
+
+    async def parse_planning_decision(
+        request: Request, schema: type[PlanningDecisionRequest]
+    ) -> tuple[PlanningDecisionRequest, bool]:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0]
+        wants_html = (
+            "text/html" in request.headers.get("accept", "")
+            and content_type != "application/json"
+        )
+        if content_type == "application/json":
+            try:
+                payload = await request.json()
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=422, detail="Invalid request body"
+                ) from exc
+        else:
+            form = urllib.parse.parse_qs(
+                (await request.body()).decode("utf-8", errors="strict"),
+                keep_blank_values=True,
+            )
+            payload = {
+                key: values if key == "scenario_ids" else values[-1]
+                for key, values in form.items()
+            }
+            payload.pop("csrf_token", None)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Invalid planning decision")
+        return schema.model_validate(payload), wants_html
+
+    def effective_planning_data() -> dict[str, Any]:
+        plan_path = resolve_planning_plan_path(
+            cfg.base_dir, cfg.output_dir, cfg.spec_path
+        )
+        data = get_planning_data(cfg.base_dir, cfg.output_dir, cfg.spec_path)
+        if plan_path is None:
+            data.update(
+                storage_available=True,
+                expected_plan_hash="",
+                plan_ref="",
+                approvable_count=0,
+            )
+            return data
+        plan = TestPlanningService().load_plan(plan_path)
+        workspace_root = cfg.base_dir.resolve()
+        storage_available = True
+        try:
+            manager = DatabaseManager(cfg.db_path)
+            try:
+                repository = PlanningApprovalRepository(manager)
+                service = PlanningApprovalService(repository, workspace_root)
+                expected_hash, _ = service.fingerprint(plan)
+                states = service.evaluate_plan(plan)
+                records = repository.list_current_for_plan(plan.plan_id)
+            finally:
+                manager.close()
+        except (sqlite3.Error, OSError, MalformedApprovalRecordError):
+            storage_available = False
+            expected_hash = ""
+            records = []
+            states = {
+                scenario.scenario_id: "STORAGE_UNAVAILABLE"
+                for scenario in plan.scenarios
+                if scenario.origin.value == "AI_PROPOSED"
+            }
+        storage_available = storage_available and not any(
+            state == "STORAGE_UNAVAILABLE" for state in states.values()
+        )
+        raw = plan.to_dict()
+        current_records = {record.scenario_id: record for record in records}
+        scenarios = []
+        for scenario in plan.scenarios:
+            values = scenario.to_dict()
+            values.update(
+                name=scenario.title,
+                title=scenario.title,
+                status=states.get(scenario.scenario_id, scenario.approval_status.value),
+                oracle_provenance=(
+                    scenario.steps[0].oracle_type.value if scenario.steps else "UNKNOWN"
+                ),
+                fixtures=scenario.test_data_requirements,
+                approval_expires_at=(
+                    current_records[scenario.scenario_id].expires_at.isoformat()
+                    if scenario.scenario_id in current_records
+                    and current_records[scenario.scenario_id].expires_at
+                    else None
+                ),
+            )
+            scenarios.append(values)
+        approved_count = sum(s["status"] == "APPROVED" for s in scenarios)
+        proposed_count = sum(s["status"] != "APPROVED" for s in scenarios)
+        summary = {
+            "scenarios_by_origin": {"DETERMINISTIC": 0, "AI_PROPOSED": 0},
+            "scenarios_by_category": {},
+            "scenarios_by_priority": {},
+            **plan.summary,
+        }
+        data.update(
+            plan_id=plan.plan_id,
+            title=plan.title,
+            summary=summary,
+            scenarios=scenarios[:100],
+            total_scenarios=len(plan.scenarios),
+            approved_count=approved_count,
+            proposed_count=proposed_count,
+            expected_plan_hash=expected_hash,
+            plan_ref=plan_path.name,
+            storage_available=storage_available,
+            approvable_count=sum(
+                scenario["origin"] == "AI_PROPOSED"
+                and scenario["status"] not in {"APPROVED", "STORAGE_UNAVAILABLE"}
+                for scenario in scenarios
+            ),
+            raw_plan=raw,
+        )
+        return data
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -587,6 +768,8 @@ def create_web_app(
             allow_mutation=execution_policy.allow_mutations,
             execute=False,  # Default to safe offline preview
             preview_only=True,
+            approval_db_path=cfg.db_path,
+            approval_workspace_root=cfg.base_dir,
         )
 
         try:
@@ -628,11 +811,27 @@ def create_web_app(
     @app.get("/planning", response_class=HTMLResponse)
     def planning_page(request: Request) -> HTMLResponse:
         """Render planned test scenarios, oracle provenance, and human review status."""
-        plan_data = get_planning_data(
-            cfg_base_dir=cfg.base_dir,
-            cfg_output_dir=cfg.output_dir,
-            cfg_spec_path=cfg.spec_path,
-        )
+        try:
+            plan_data = effective_planning_data()
+        except (
+            OSError,
+            DefinitionError,
+            PathTraversalError,
+            ApprovalError,
+            json.JSONDecodeError,
+        ):
+            plan_data = get_planning_data(cfg.base_dir, cfg.output_dir, cfg.spec_path)
+            plan_data.update(
+                storage_available=False,
+                expected_plan_hash="",
+                approvable_count=0,
+                scenarios=[
+                    {**scenario, "status": "STORAGE_UNAVAILABLE"}
+                    if scenario.get("origin") == "AI_PROPOSED"
+                    else scenario
+                    for scenario in plan_data.get("scenarios", [])
+                ],
+            )
         return render_authenticated(
             request,
             "planning.html",
@@ -641,20 +840,158 @@ def create_web_app(
 
     @app.post("/api/planning/approve")
     async def approve_planning_api(request: Request) -> Response:
-        """Approve proposed test scenarios after centralized request checks."""
-        content_type = request.headers.get("content-type", "")
-        if (
-            "text/html" in request.headers.get("accept", "")
-            and "application/json" not in content_type
-        ):
-            return RedirectResponse(
-                url="/planning", status_code=status.HTTP_303_SEE_OTHER
+        try:
+            payload, wants_html = await parse_planning_decision(
+                request, PlanningApprovalRequest
+            )
+            plan_path, plan, approval_service, expected, states = resolve_active_plan()
+            scenario_origins = {
+                scenario.scenario_id: scenario.origin.value
+                for scenario in plan.scenarios
+            }
+            if any(
+                scenario_origins.get(scenario_id) != "AI_PROPOSED"
+                for scenario_id in payload.scenario_ids
+            ):
+                raise ApprovalError("Only AI-proposed scenarios can be approved")
+            if "STORAGE_UNAVAILABLE" in states.values():
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "Planning approval storage unavailable"},
+                )
+            if not secrets.compare_digest(payload.expected_plan_hash, expected):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "Plan changed; reload before deciding"},
+                )
+            session_hash = getattr(request.state, "session_hash", None)
+            records = approval_service.approve_scenarios(
+                plan,
+                plan_path.name,
+                payload.scenario_ids,
+                payload.expected_plan_hash,
+                session_hash,
+                ttl_days=payload.ttl_days,
+                reason=payload.reason,
+            )
+            if wants_html:
+                return RedirectResponse("/planning", status_code=303)
+            return JSONResponse(
+                content={
+                    "status": "success",
+                    "decision": "APPROVED",
+                    "approval_ids": [r.approval_id for r in records],
+                }
+            )
+        except ValidationError:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "Invalid planning decision"},
+            )
+        except UnicodeDecodeError:
+            return JSONResponse(
+                status_code=422, content={"error": "Invalid request body"}
+            )
+        except json.JSONDecodeError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "No active plan"})
+        except StalePlanError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        except PathTraversalError:
+            return JSONResponse(
+                status_code=400, content={"error": "Plan or contract path is unsafe"}
+            )
+        except ApprovalError as exc:
+            return JSONResponse(status_code=422, content={"error": str(exc)})
+        except DefinitionError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except (ApprovalStorageError, sqlite3.Error, OSError):
+            return JSONResponse(
+                status_code=503,
+                content={"error": "Planning approval storage unavailable"},
             )
 
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={"status": "success", "message": "Scenarios approved"},
-        )
+    @app.post("/api/planning/revoke")
+    async def revoke_planning_api(request: Request) -> Response:
+        try:
+            payload, wants_html = await parse_planning_decision(
+                request, PlanningRevocationRequest
+            )
+            plan_path, plan, approval_service, expected, states = resolve_active_plan()
+            scenario_origins = {
+                scenario.scenario_id: scenario.origin.value
+                for scenario in plan.scenarios
+            }
+            if any(
+                scenario_origins.get(scenario_id) != "AI_PROPOSED"
+                for scenario_id in payload.scenario_ids
+            ):
+                raise ApprovalError("Only AI-proposed scenarios can be revoked")
+            if "STORAGE_UNAVAILABLE" in states.values():
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "Planning approval storage unavailable"},
+                )
+            if not secrets.compare_digest(payload.expected_plan_hash, expected):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "Plan changed; reload before deciding"},
+                )
+            session_hash = getattr(request.state, "session_hash", None)
+            records = approval_service.revoke_scenarios(
+                plan,
+                plan_path.name,
+                payload.scenario_ids,
+                payload.expected_plan_hash,
+                session_hash,
+                reason=payload.reason,
+            )
+            if wants_html:
+                return RedirectResponse("/planning", status_code=303)
+            return JSONResponse(
+                content={
+                    "status": "success",
+                    "decision": "REVOKED",
+                    "approval_ids": [r.approval_id for r in records],
+                }
+            )
+        except ValidationError:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "Invalid planning decision"},
+            )
+        except UnicodeDecodeError:
+            return JSONResponse(
+                status_code=422, content={"error": "Invalid request body"}
+            )
+        except json.JSONDecodeError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "No active plan"})
+        except StalePlanError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        except PathTraversalError:
+            return JSONResponse(
+                status_code=400, content={"error": "Plan or contract path is unsafe"}
+            )
+        except ApprovalError as exc:
+            return JSONResponse(status_code=422, content={"error": str(exc)})
+        except DefinitionError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except (ApprovalStorageError, sqlite3.Error, OSError):
+            return JSONResponse(
+                status_code=503,
+                content={"error": "Planning approval storage unavailable"},
+            )
 
     @app.get("/execution", response_class=HTMLResponse)
     def execution_page(request: Request, run_id: str | None = None) -> HTMLResponse:

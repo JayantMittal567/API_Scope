@@ -1,3 +1,23 @@
+# 2026-12-17 — Phase 2C-2 Final Guided Workspace Correction
+- Added trusted `approval_workspace_root` to guided options: web uses configured base_dir, CLI uses invocation cwd, and direct callers use explicit root or safe cwd fallback; contract containment remains enforced.
+- Guided review warning now reports the count of AI proposals still unapproved. Tests cover Stage 3 approval, Stage 4 compilation, Stage 5 fixtures, unchanged source plan, preview-only execution, and external contract rejection.
+- Verification via `.venv`: focused guided/CLI/web approval tests 53 passed; Ruff passed; format check passed (218 files); full suite 976 passed in 133.14s; CRLF-aware diff check passed.
+- Regenerated `%TEMP%\apiscope-phase2c2-review.zip` against `94df813` with complete diff, all changed/new files, Git state and actual verification outputs; Phase 2C-2 remains pending GPT/AGY review.
+# 2026-12-17 — Phase 2C-2 Final CLI Integration Corrections
+- CLI plan fingerprints now use the trusted invocation workspace root; approved plans in output directories can reference in-workspace contracts while outside contracts remain blocked.
+- Centralized CLI DB resolution: APISCOPE_DB_PATH wins; otherwise reuse only an existing ready `.apiscope/history.db`; compile, prepare and guided share the result without creating a missing database. README documents custom `serve --db` sharing.
+- Verification via `.venv`: focused CLI/web approval/guided tests 42 passed; Ruff passed; format check passed (218 files); full suite 975 passed in 128.20s; CRLF-aware diff check passed.
+- Regenerated `%TEMP%\apiscope-phase2c2-review.zip` against `94df813`, including complete diff, all changed/new files, Git state and actual verification outputs; Phase 2C-2 remains pending GPT/AGY review.
+# 2026-12-17 — Phase 2C-2 GPT Review Corrections
+- Removed the individual approval form's redundant TTL field so HTML uses the strict default; invalid form values and JSON boolean/string/float TTL values remain rejected.
+- Guided human-review warning now depends on effective AI approval state; storage-unavailable warning remains separate and proposals stay blocked. Documented the page's two-read status/expiry race without changing Phase 2C-1.
+- Verification via `.venv`: focused web/guided tests 24 passed; Ruff passed; format check passed (218 files); full suite 971 passed in 89.24s.
+- Regenerated `%TEMP%\apiscope-phase2c2-review.zip` with full baseline `94df813` diff, changed/new files, Git state and actual verification output; Phase 2C-2 remains pending GPT/AGY review.
+# 2026-12-17 — Phase 2C-2 Persistent Planning Approval Integration
+- Reused committed Phase 2C-1 persistence/fingerprinting; integrated shared plan resolution, strict approve/revoke APIs, dashboard effective states and CSRF-protected forms.
+- Added approval overlays to CLI compile/prepare and guided stages 3–5; proposals fail closed without configured/available storage, and guided remains preview-only.
+- Verification via `.venv`: focused web/guided/CLI tests 30 passed; Ruff check passed; format check passed (218 files); full suite 970 passed in 101.14s; CRLF-aware diff check passed.
+- Review ZIP `%TEMP%\apiscope-phase2c2-review.zip` contains the full `94df813` diff, all changed/new files, Git state, verification, summary and limitations; pending GPT review and AGY audit.
 # 2026-12-17 — Phase 2C-1 Invalid Decision Hardening
 - `PlanningApprovalRepository._from_row()` now accepts only APPROVED/REVOKED and raises `MalformedApprovalRecordError` for any corrupted persisted decision.
 - The existing single-snapshot evaluation maps malformed decisions to STORAGE_UNAVAILABLE for all AI proposals and preserves deterministic intrinsic statuses.

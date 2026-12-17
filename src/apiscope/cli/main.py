@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import sqlite3
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -51,13 +53,18 @@ from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
-from apiscope.data.repositories import RunRepository
+from apiscope.data.repositories import (
+    PlanningApprovalRepository,
+    RunRepository,
+    check_database_readiness,
+)
 from apiscope.definitions.collection import (
     TestCollection,
     load_collection,
     validate_safe_path,
 )
 from apiscope.definitions.environment import Environment, load_environment
+from apiscope.definitions.models import DefinitionStatus
 from apiscope.definitions.yaml_loader import load_test_definition
 from apiscope.execution import WorkflowExecutionService
 from apiscope.execution.models import WorkflowDryRunReport, WorkflowExecutionResult
@@ -78,6 +85,8 @@ from apiscope.orchestration import (
     GuidedWorkflowService,
     StageStatus,
 )
+from apiscope.planning.approval_service import ApprovalError, PlanningApprovalService
+from apiscope.planning.models import ScenarioOrigin, TestPlan
 from apiscope.planning.service import TestPlanningService
 from apiscope.reports.report_service import ReportService
 from apiscope.trust import (
@@ -92,6 +101,56 @@ EXIT_OK: int = 0
 EXIT_TEST_FAILURE: int = 1
 EXIT_WARNINGS_STRICT: int = 2
 EXIT_TOOL_ERROR: int = 3
+
+
+def _resolve_cli_approval_db_path() -> Path | None:
+    """Resolve the shared approval database without creating a missing store."""
+    configured_path = os.getenv("APISCOPE_DB_PATH")
+    selected_path = (
+        Path(configured_path)
+        if configured_path is not None
+        else DashboardConfig().db_path
+    )
+    candidate = (
+        selected_path if selected_path.is_absolute() else Path.cwd() / selected_path
+    )
+    try:
+        return (
+            candidate.resolve()
+            if candidate.is_file() and check_database_readiness(candidate)
+            else None
+        )
+    except OSError:
+        return None
+
+
+def _cli_plan_with_approvals(plan_path: Path) -> TestPlan:
+    """Load a plan and overlay configured persistent approvals, failing closed."""
+    plan = TestPlanningService().load_plan(plan_path)
+    db_path = _resolve_cli_approval_db_path()
+    if db_path:
+        manager = None
+        try:
+            manager = DatabaseManager(db_path)
+            service = PlanningApprovalService(
+                PlanningApprovalRepository(manager),
+                Path.cwd().resolve(),
+            )
+            return service.apply_approvals(plan)
+        except (sqlite3.Error, OSError, ApprovalError, PathTraversalError):
+            typer.echo(
+                "Warning: approval storage unavailable; AI proposals remain blocked.",
+                err=True,
+            )
+        finally:
+            if manager is not None:
+                manager.close()
+    result = TestPlan.from_dict(plan.to_dict())
+    for scenario in result.scenarios:
+        if scenario.origin == ScenarioOrigin.AI_PROPOSED:
+            scenario.approval_status = DefinitionStatus.PROPOSED
+    return result
+
 
 app = typer.Typer(
     name="apiscope",
@@ -2083,8 +2142,18 @@ def compile_plan_cmd(
     """
     try:
         compiler = TestPlanCompiler()
+        effective_plan = (
+            TestPlanningService().load_plan(plan)
+            if include_proposed
+            else _cli_plan_with_approvals(plan)
+        )
+        if include_proposed:
+            typer.echo(
+                "Warning: --include-proposed is a legacy diagnostic override, not a persisted human approval.",
+                err=True,
+            )
         suite, compilation_report = compiler.compile_plan(
-            plan=plan,
+            plan=effective_plan,
             spec_path=spec,
             contract_path=contract,
             intelligence_path=intelligence,
@@ -2221,8 +2290,18 @@ def prepare_tests_cmd(
     """
     try:
         service = FixtureService()
+        effective_plan = (
+            TestPlanningService().load_plan(plan)
+            if include_proposed
+            else _cli_plan_with_approvals(plan)
+        )
+        if include_proposed:
+            typer.echo(
+                "Warning: --include-proposed is a legacy diagnostic override, not a persisted human approval.",
+                err=True,
+            )
         suite, prep_report = service.prepare_tests(
-            plan=plan,
+            plan=effective_plan,
             spec_path=spec,
             contract_path=contract,
             intelligence_path=intelligence,
@@ -3964,6 +4043,8 @@ def guided(
             preview_only=preview_only,
             existing_run_file=safe_rf,
             fixture_file=safe_ff,
+            approval_db_path=_resolve_cli_approval_db_path(),
+            approval_workspace_root=Path.cwd(),
             enable_ai=ai,
             ai_provider=ai_provider,
             ai_api_key=ai_key,

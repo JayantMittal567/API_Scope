@@ -799,6 +799,7 @@ _PLANNING_TEMPLATE = """{% extends "base.html" %}
 <div style="margin-bottom:1.25rem;">
   <h1 style="font-size:1.5rem; font-weight:700;">Test Planning &amp; Review</h1>
   <p style="color:var(--text-muted); font-size:0.85rem;">Synthesized test scenarios, oracle provenance, fixture prerequisites, and human authorization.</p>
+  {% if data.plan_id %}<p>Plan <code>{{ data.plan_id }}</code> · fingerprint <code>{{ data.expected_plan_hash[:12] }}</code></p>{% endif %}
 </div>
 
 <div class="stats-grid">
@@ -820,17 +821,22 @@ _PLANNING_TEMPLATE = """{% extends "base.html" %}
   </div>
 </div>
 
-{% if data.proposed_count > 0 %}
+{% if data.approvable_count > 0 and data.storage_available %}
 <div class="alert alert-warning" style="display:flex; justify-content:space-between; align-items:center;">
   <div>
     <strong>Human Review Required:</strong> {{ data.proposed_count }} scenario(s) are in PROPOSED status and require human review.
   </div>
   <form method="POST" action="/api/planning/approve" style="margin:0;">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="expected_plan_hash" value="{{ data.expected_plan_hash }}">
+    {% for sc in data.scenarios if sc.origin == 'AI_PROPOSED' and sc.status != 'APPROVED' and sc.status != 'STORAGE_UNAVAILABLE' %}
+    <input type="hidden" name="scenario_ids" value="{{ sc.scenario_id }}">
+    {% endfor %}
     <button type="submit" class="btn btn-primary btn-sm">Approve Proposed Scenarios</button>
   </form>
 </div>
 {% endif %}
+{% if not data.storage_available %}<div class="alert alert-warning">Approval storage unavailable. Approval controls are disabled.</div>{% endif %}
 
 {% if data.missing_prerequisites %}
 <div class="card">
@@ -860,18 +866,27 @@ _PLANNING_TEMPLATE = """{% extends "base.html" %}
           <th>Origin</th>
           <th>Status</th>
           <th>Oracle Provenance</th>
+          <th>Decision</th>
         </tr>
       </thead>
       <tbody>
         {% for sc in data.scenarios %}
         <tr>
           <td><code>{{ sc.scenario_id }}</code></td>
-          <td><strong>{{ sc.name }}</strong></td>
+          <td><strong>{{ sc.title }}</strong></td>
           <td><span class="badge badge-info">{{ sc.category }}</span></td>
           <td><span class="badge {% if sc.priority == 'HIGH' %}badge-fail{% else %}badge-skip{% endif %}">{{ sc.priority }}</span></td>
           <td><span class="badge {% if sc.origin == 'AI_PROPOSED' %}badge-ai{% else %}badge-info{% endif %}">{{ sc.origin }}</span></td>
-          <td><span class="badge {% if sc.status == 'APPROVED' %}badge-pass{% else %}badge-warn{% endif %}">{{ sc.status }}</span></td>
+          <td><span class="badge {% if sc.status == 'APPROVED' %}badge-pass{% elif sc.status == 'STORAGE_UNAVAILABLE' %}badge-fail{% else %}badge-warn{% endif %}">{{ sc.status }}</span></td>
           <td>{{ sc.oracle_provenance }}</td>
+          <td>
+            {% if sc.approval_expires_at %}<small>Expires {{ sc.approval_expires_at }}</small>{% endif %}
+            {% if data.storage_available and sc.origin == 'AI_PROPOSED' and sc.status == 'APPROVED' %}
+            <form method="POST" action="/api/planning/revoke"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="expected_plan_hash" value="{{ data.expected_plan_hash }}"><input type="hidden" name="scenario_ids" value="{{ sc.scenario_id }}"><button type="submit" class="btn btn-secondary btn-sm">Revoke</button></form>
+            {% elif data.storage_available and sc.origin == 'AI_PROPOSED' and sc.status != 'STORAGE_UNAVAILABLE' %}
+            <form method="POST" action="/api/planning/approve"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="expected_plan_hash" value="{{ data.expected_plan_hash }}"><input type="hidden" name="scenario_ids" value="{{ sc.scenario_id }}"><button type="submit" class="btn btn-primary btn-sm">Approve</button></form>
+            {% else %}—{% endif %}
+          </td>
         </tr>
         {% endfor %}
       </tbody>

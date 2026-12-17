@@ -1,3 +1,26 @@
+# Phase 2C-2 Persistent Planning Approval Integration
+
+## Current status
+
+- **State:** Implementation complete; Phase 2C-2 is pending GPT source review and AGY independent audit. The Stage 2C-1 implementation at baseline `94df813` was reused without changes.
+- **Web API:** `/api/planning/approve` and `/api/planning/revoke` use one configured artifact resolver for `/planning` and POST requests. Requests require a lowercase SHA-256 fingerprint, 1–100 unique scenario IDs, optional reason up to 500 characters; approval TTL is a strict integer from 1–30 (default 7). Only AI-proposed scenarios are eligible. The server reloads the plan, fingerprints plan plus contract, compares with constant-time comparison, and stores a pseudonymous session identity. HTML form CSRF is removed only after centralized middleware validation; repeated IDs are preserved. Stale plan returns 409, bad input 422, unsafe/invalid active plan 400, missing plan 404 and storage errors 503.
+- **Dashboard:** Model-backed loading uses scenario `title` and `approval_status`; serialized AI status is not trusted. It shows plan ID, short effective fingerprint, effective statuses and expiry, with per-scenario and approve-all forms. Storage errors disable controls and show `STORAGE_UNAVAILABLE` for AI proposals.
+- **GPT correction pass:** Individual approval forms omit the redundant `ttl_days` field and use the strict schema default of 7; JSON TTL remains strict. Guided workflow emits the human-review warning only when an AI proposal is not effectively approved; storage failure retains its separate warning and fails closed.
+- **Snapshot observation:** Planning-page status evaluation and expiry display currently use separate repository reads. A concurrent approval/revocation between those reads can make a displayed expiry briefly inconsistent with its status. Sharing the Phase 2C-1 evaluation snapshot would require changing that protected service API; this pass documents the narrow race rather than duplicating approval-state logic in the web layer.
+- **Correction verification:** focused web approval/guided workflow tests 24 passed in 4.88s; Ruff passed; format check passed (218 files); full suite 971 passed in 89.24s. The review ZIP was regenerated with the full `94df813` diff and current Git state.
+- **Final CLI corrections:** CLI approval fingerprinting uses the trusted invocation workspace (`Path.cwd()`), matching plan-generation path semantics rather than deriving a root from the plan file. CLI compile/prepare/guided share one DB resolver: explicit `APISCOPE_DB_PATH` wins; otherwise the existing initialized `.apiscope/history.db` is reused; a missing DB remains absent and proposals stay blocked. README documents matching custom `serve --db` paths through `APISCOPE_DB_PATH`.
+- **Guided contract root:** `GuidedWorkflowOptions.approval_workspace_root` carries the trusted workspace boundary. Web sets `DashboardConfig.base_dir`, CLI sets its validated invocation cwd, and direct service callers can set it explicitly; omitted direct-call values safely fall back to cwd. `validate_safe_path()` still rejects external contracts. Guided review warnings now display the count of AI proposals actually not approved.
+- **Final guided verification:** focused guided/CLI/web approval tests 53 passed in 16.83s; Ruff check passed; format check passed (218 files); full suite 976 passed in 133.14s; CRLF-aware diff check passed. The workspace regression covers approval through Stage 3, compilation in Stage 4, fixture preparation in Stage 5, unchanged proposal JSON, preview-only behavior, and external-contract rejection.
+- **Final CLI verification:** focused CLI, web approval and guided workflow tests 42 passed in 13.29s; Ruff check passed; format check passed (218 files); full suite 975 passed in 128.20s; CRLF-aware diff check passed. The default DB regression persists an approval for a plan stored separately from its in-workspace contract; an out-of-workspace contract remains blocked.
+- **Pipeline:** CLI compile/prepare and guided Stage 3–5 apply `PlanningApprovalService` overlays to independent copies. Compiler and fixture service remain database-free and receive `include_proposed=False`; original plans are not rewritten. Guided review counts effective states, records approval states/storage configuration, and stays preview-only. CLI uses one shared database resolver: explicit `APISCOPE_DB_PATH` wins; otherwise the existing initialized `.apiscope/history.db` is reused; a missing or unready database is not created and AI proposals stay blocked. Custom dashboard `serve --db` paths require the same `APISCOPE_DB_PATH` for separate CLI invocations. `--include-proposed` remains a warned, explicit diagnostic override for compile/prepare only. Run/dry-run paths have no TestPlan to fingerprint and receive no overlay.
+- **Security audit:** No execution permission is granted by approval. Existing authentication/CSRF middleware remains in place. Browser requests contain no plan path. The existing resolver constrains discovered artifacts to configured search roots; contract fingerprinting uses the configured workspace boundary. Production, target-access, redirect, mutation and guided-preview policies were not changed.
+- **Verification via `.venv`:** focused web approval/guided/CLI suite: 30 passed in 9.06s; Ruff check passed; Ruff format check passed (218 files); full `pytest tests -q`: 970 passed in 101.14s; `git -c core.whitespace=cr-at-eol diff --check` passed. The ordinary `git diff --check` reports CRLF added-line whitespace in CRLF files; no source whitespace errors remain under the repository CRLF setting.
+- **Review bundle:** `%TEMP%\apiscope-phase2c2-review.zip` contains complete diff against `94df813`, full changed/new files, Git state, actual verification output, implementation summary and limitations. ZIP integrity verified.
+- **Files:** CLI, orchestration models/service, planning models, web app/data loader/templates; compiler CLI and CSRF integration tests, guided workflow, guided CLI, preview-safety and professional dashboard tests, new web planning approval integration tests, README, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- **Git:** branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `94df813a691af571faf44a305914d43d375282d5`; changes remain unstaged and uncommitted. No stage, commit, push, reset, clean or stash operations. Next roadmap phase is 2D after review approval.
+
+---
+
 ## Phase 2C-1 Final GPT Review Correction — Persisted Decision Validation
 
 - `_from_row()` explicitly validates that persisted decisions are exactly `APPROVED` or `REVOKED`; malformed values raise `MalformedApprovalRecordError`.
@@ -32,7 +55,7 @@
 
 # HANDOFF.md
 
-## Current — Phase 2B-3 Stage B Web Mutation Authorization
+## Historical — Phase 2B-3 Stage B Web Mutation Authorization
 
 - **Implementation:** Added FastAPI-independent `authorize_execution_policy`. Web requests default to read-only; ordinary mutation permission requires the `serve --allow-mutation` server opt-in, a strict boolean request flag, and isolated-environment confirmation. `prod`, `production`, `live`, and YAML `is_production: true` environments reject requested mutations. Web policies always set destructive permission false; unknown methods and risky GET endpoints remain blocked.
 - **Environment compatibility:** `Environment.is_production` defaults to false, preserving existing YAML configurations. `load_environment()` validates the optional YAML boolean and propagates it into the environment used by `/api/runs` before authorization.
@@ -42,7 +65,7 @@
 - **Review bundle:** `%TEMP%\apiscope-phase2b3-stageb-review.zip` contains changed files, untracked files, baseline diff, Git state, verification outputs, summary, and limitations.
 - **Git:** Branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `2354dedd76b6d856c493651698c33d8de101d990`. No staging, commit, push, reset, clean, or stash operations performed.
 
-## Current — Phase 2B-2C Dashboard Template and JavaScript CSRF Integration
+## Historical — Phase 2B-2C Dashboard Template and JavaScript CSRF Integration
 
 - **Phase 2B-3 Stage A:** `ExecutionSafetyPolicy` now accepts `allow_destructive: bool | None`; `None` preserves legacy inference, explicit false independently blocks destructive operations. Evaluation checks destructive permission only for DESTRUCTIVE risk. MUTATING still checks only mutation permission; UNKNOWN and production fencing remain unchanged.
 - **Compatibility:** all in-repository callers reviewed. CLI/orchestration callers omitting `allow_destructive` retain the prior mutation-implies-destructive behavior; explicit CLI and workflow destructive options remain honored. `clone()` copies resolved independent booleans, while explicit clone overrides change only the requested permission. No CLI, web, or workflow source was changed.
