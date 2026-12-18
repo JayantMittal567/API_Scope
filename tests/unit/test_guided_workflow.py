@@ -216,13 +216,25 @@ def test_scenario_c_missing_fixture_deferred_execution(tmp_path: Path) -> None:
     )
 
     svc = GuidedWorkflowService()
-    result = svc.run_guided_workflow(opts)
+    progress = []
+    result = svc.run_guided_workflow(
+        opts,
+        on_progress=lambda current, total, message: progress.append(
+            (current, total, message)
+        ),
+    )
 
     assert result.preview is not None
     assert (
         result.manifest.stage_records[WorkflowStage.CONTROLLED_EXECUTION.value].status
         == StageStatus.SKIPPED
     )
+    skipped_update = next(
+        item for item in progress if "CONTROLLED_EXECUTION" in item[2]
+    )
+    assert skipped_update[0] == 7
+    assert skipped_update[1] == 11
+    assert "skipped" in skipped_update[2].lower()
 
 
 def test_scenario_d_unapproved_ai_scenario_excluded(tmp_path: Path) -> None:

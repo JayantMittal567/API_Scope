@@ -32,6 +32,7 @@ from apiscope.compiler.service import TestPlanCompiler
 from apiscope.contract.models import CanonicalContract, ContractQualityReport
 from apiscope.contract.normalizer import ContractNormalizer
 from apiscope.contract.service import ContractAnalysisService
+from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.contracts import RequestExecutorProtocol
 from apiscope.core.exceptions import ConfigurationError, DefinitionError
 from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
@@ -124,7 +125,11 @@ class GuidedWorkflowService:
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def run_guided_workflow(
-        self, options: GuidedWorkflowOptions
+        self,
+        options: GuidedWorkflowOptions,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> GuidedWorkflowResult:
         """Execute the complete guided API testing pipeline in dependency order.
 
@@ -196,6 +201,11 @@ class GuidedWorkflowService:
         silent_report: SilentFailureReport | None = None
         inventory_report: EndpointInventoryReport | None = None
         trust_report: TrustAssessmentReport | None = None
+        completed_stages = 0
+
+        def _check_abort() -> None:
+            if should_abort is not None and should_abort():
+                raise JobCanceledError("Job cancellation requested")
 
         def _record_stage(
             stage: WorkflowStage,
@@ -223,10 +233,21 @@ class GuidedWorkflowService:
                 rec.artifact_paths.extend(artifacts)
             if details:
                 rec.details.update(details)
+            nonlocal completed_stages
+            if status != StageStatus.FAILED:
+                completed_stages += 1
+                if on_progress is not None:
+                    message = (
+                        f"{stage.value} skipped: {summary}"
+                        if status == StageStatus.SKIPPED
+                        else stage.value
+                    )
+                    on_progress(completed_stages, 11, message)
 
         # -------------------------------------------------------------
         # STAGE 1: PROJECT_INSPECTION
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.PROJECT_INSPECTION
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -286,6 +307,8 @@ class GuidedWorkflowService:
                     "modules_count": len(intel_report.modules),
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during PROJECT_INSPECTION")
             _record_stage(
@@ -299,6 +322,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 2: CONTRACT_ANALYSIS
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.CONTRACT_ANALYSIS
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -359,6 +383,8 @@ class GuidedWorkflowService:
                     "readiness": readiness_counts,
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during CONTRACT_ANALYSIS")
             _record_stage(
@@ -372,6 +398,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 3: TEST_PLANNING
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.TEST_PLANNING
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -509,6 +536,8 @@ class GuidedWorkflowService:
                     "approval_storage_configured": bool(options.approval_db_path),
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during TEST_PLANNING")
             _record_stage(
@@ -522,6 +551,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 4: TEST_COMPILATION
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.TEST_COMPILATION
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -585,6 +615,8 @@ class GuidedWorkflowService:
                     "blocked_scenarios": compilation_report.blocked_count,
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during TEST_COMPILATION")
             _record_stage(
@@ -598,6 +630,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 5: FIXTURE_PREPARATION
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.FIXTURE_PREPARATION
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -660,6 +693,8 @@ class GuidedWorkflowService:
                     "unresolved_fixtures": len(fixture_report.missing_fixtures),
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during FIXTURE_PREPARATION")
             _record_stage(
@@ -673,6 +708,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 6: EXECUTION_PREVIEW (Dry-Run: Zero Network Calls)
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.EXECUTION_PREVIEW
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -836,6 +872,8 @@ class GuidedWorkflowService:
                 artifacts=[prev_file.name],
                 details=preview.to_dict(),
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during EXECUTION_PREVIEW")
             _record_stage(
@@ -849,6 +887,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 7: CONTROLLED_EXECUTION
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.CONTROLLED_EXECUTION
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -975,6 +1014,8 @@ class GuidedWorkflowService:
                             "skipped": active_run.skipped_tests,
                         },
                     )
+            except JobCanceledError:
+                raise
             except Exception as err:
                 logger.exception("Error during CONTROLLED_EXECUTION")
                 _record_stage(
@@ -988,6 +1029,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 8: FAILURE_INVESTIGATION
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.FAILURE_INVESTIGATION
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -1020,6 +1062,8 @@ class GuidedWorkflowService:
                     artifacts=[inv_file.name],
                     details={"findings_count": len(inv_report.findings)},
                 )
+            except JobCanceledError:
+                raise
             except Exception as err:
                 logger.exception("Error during FAILURE_INVESTIGATION")
                 _record_stage(
@@ -1033,6 +1077,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 9: SILENT_FAILURE_AND_COVERAGE_DIAGNOSTICS
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.SILENT_FAILURE_AND_COVERAGE_DIAGNOSTICS
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -1079,6 +1124,8 @@ class GuidedWorkflowService:
                     "passed_ops": inventory_report.coverage_summary.passed_operations_count,
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during SILENT_FAILURE_AND_COVERAGE_DIAGNOSTICS")
             _record_stage(
@@ -1092,6 +1139,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 10: TRUST_ASSESSMENT
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.TRUST_ASSESSMENT
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()
@@ -1150,6 +1198,8 @@ class GuidedWorkflowService:
                     "findings_count": len(trust_report.findings),
                 },
             )
+        except JobCanceledError:
+            raise
         except Exception as err:
             logger.exception("Error during TRUST_ASSESSMENT")
             _record_stage(
@@ -1163,6 +1213,7 @@ class GuidedWorkflowService:
         # -------------------------------------------------------------
         # STAGE 11: REPORT_EXPORT
         # -------------------------------------------------------------
+        _check_abort()
         stg = WorkflowStage.REPORT_EXPORT
         t0 = time.perf_counter()
         manifest.stage_records[stg.value].started_at = self._clock().isoformat()

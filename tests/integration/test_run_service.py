@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
+from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.exceptions import DefinitionError
 from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
 from apiscope.core.results import CaseStatus
@@ -70,13 +71,21 @@ def test_three_step_request_chain_passes_and_resolves_types() -> None:
     )
 
     collection = load_collection("examples/m4_chaining_suite.yaml")
-    run_result = service.run_collection(collection)
+    progress: list[tuple[int, int, str]] = []
+    run_result = service.run_collection(
+        collection,
+        on_progress=lambda current, total, message: progress.append(
+            (current, total, message)
+        ),
+    )
 
     assert run_result.run_id == "fixed-run-uuid-001"
     assert run_result.all_passed is True
     assert run_result.total_tests == 3
     assert run_result.passed_tests == 3
     assert len(recorded_requests) == 3
+    assert [entry[:2] for entry in progress] == [(1, 3), (2, 3), (3, 3)]
+    assert progress[-1][2] == "Get Order"
 
     # Step 1 asserts
     step1 = run_result.results[0]
@@ -97,6 +106,22 @@ def test_three_step_request_chain_passes_and_resolves_types() -> None:
     assert step3.test_name == "Get Order"
     assert step3.status == CaseStatus.PASSED
     assert step3.status_code == 200
+
+
+def test_run_service_cooperative_abort_prevents_first_request() -> None:
+    requests = []
+    executor = RequestExecutor(
+        transport=httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200)
+        )
+    )
+    service = RunService(executor=executor)
+    with pytest.raises(JobCanceledError):
+        service.run_collection(
+            load_collection("examples/m4_chaining_suite.yaml"),
+            should_abort=lambda: True,
+        )
+    assert requests == []
 
 
 def test_secret_chaining_raw_at_runtime_and_masked_in_results() -> None:

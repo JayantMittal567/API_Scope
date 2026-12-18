@@ -13,13 +13,12 @@ import secrets
 import sqlite3
 import sys
 import urllib.parse
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import (
@@ -57,6 +56,7 @@ from apiscope.core.logging_config import get_logger, redact_sensitive_text
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
 from apiscope.core.safety import authorize_execution_policy
+from apiscope.core.suite_loader import load_suite_safely as _load_suite_safely
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
     MalformedApprovalRecordError,
@@ -67,12 +67,9 @@ from apiscope.data.repositories import (
     initialize_database,
 )
 from apiscope.definitions.collection import (
-    TestCollection,
-    load_collection,
     validate_safe_path,
 )
 from apiscope.definitions.environment import load_environment
-from apiscope.definitions.yaml_loader import load_test_definition
 from apiscope.generators.ai_generator import AiGeneratorService, LLMConfig
 from apiscope.generators.openapi_importer import OpenAPISpec, load_openapi_spec
 from apiscope.orchestration.models import GuidedWorkflowOptions
@@ -217,47 +214,11 @@ class AiGenerateSuiteRequest(BaseModel):
     __test__ = False
 
 
-def _load_suite_safely(suite_path: str, base_dir: Path) -> TestCollection:
-    """Safely validate, read, and load a TestCollection or single TestDefinition."""
-    safe_path = validate_safe_path(base_dir=base_dir, ref_path=suite_path)
-    if not safe_path.is_file():
-        raise DefinitionError(f"Test suite file not found: '{suite_path}'")
-
-    try:
-        content = safe_path.read_text(encoding="utf-8")
-        data = yaml.safe_load(content)
-    except Exception as err:
-        raise DefinitionError(
-            f"Error reading test suite '{suite_path}': {err}"
-        ) from err
-
-    if not isinstance(data, dict):
-        raise DefinitionError(
-            f"Test suite '{suite_path}' is not a valid dictionary mapping."
-        )
-
-    if "tests" in data:
-        return load_collection(safe_path, base_dir=base_dir)
-    elif "request" in data:
-        test_def = load_test_definition(safe_path)
-        return TestCollection(
-            name=test_def.name,
-            module=test_def.module,
-            tags=list(test_def.tags),
-            tests=[test_def],
-            base_dir=safe_path.parent,
-            file_path=safe_path,
-        )
-    else:
-        raise DefinitionError(
-            f"Test suite '{suite_path}' must contain either 'tests' or 'request'."
-        )
-
-
 def create_web_app(
     config: DashboardConfig | None = None,
     run_service: RunService | None = None,
     app_config: AppConfig | None = None,
+    run_service_factory: Callable[[Callable[[float], None]], RunService] | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI web dashboard application.
 
@@ -481,7 +442,8 @@ def create_web_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """Initialize the configured SQLite database before serving requests."""
+        """Initialize persistence and the single-process SQLite job worker."""
+        _app.state.job_manager = None
         try:
             initialize_database(cfg.db_path)
         except (sqlite3.Error, OSError) as exc:
@@ -489,7 +451,28 @@ def create_web_app(
                 "Database initialization failed (%s); starting in degraded mode",
                 type(exc).__name__,
             )
-        yield
+        else:
+            from apiscope.jobs.manager import JobManager
+
+            manager = JobManager(cfg, app_config, run_service_factory)
+            try:
+                manager.start()
+            except Exception as exc:
+                logger.warning(
+                    "Job manager startup failed (%s); starting in degraded mode",
+                    type(exc).__name__,
+                )
+            else:
+                _app.state.job_manager = manager
+        try:
+            yield
+        finally:
+            manager = getattr(_app.state, "job_manager", None)
+            if manager is not None:
+                try:
+                    manager.stop(timeout=2.0)
+                finally:
+                    _app.state.job_manager = None
 
     app = FastAPI(
         title="ApiScope Dashboard",

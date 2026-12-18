@@ -1,3 +1,17 @@
+# 2026-12-18 — Targeted Phase 2D-2 Worker Read Hardening
+- Added bounded retries for transient post-claim and cancellation-conflict `get_job()` reads; permanent errors are not retried, and retry waits stop promptly on shutdown.
+- Exhausted post-claim reads are logged, leave the claimed row RUNNING for startup recovery, clean active-job registration, and stop the worker from claiming another job; verified retry success executes once and cancellation remains cooperative.
+- Targeted worker tests: `tests/unit/test_job_manager.py` — 33 passed, 1 skipped (Windows symlink creation unavailable). Ruff, format, and `py_compile` passed on the two changed Python files.
+- Commands: `pytest tests/unit/test_job_manager.py -q`; file-scoped `ruff check`, `ruff format --check`, and `py_compile` for `manager.py` and `test_job_manager.py`. No full suite or repository-wide checks run.
+- Initial dirty worktree preserved; branch/HEAD remain `feat/v1-phase-2b-auth-csrf-mutation` / `c22fdb2304e869adb6ea6def96d39c5135b3b818`; cumulative review ZIP: `E:\APIScope\ApiScope-Phase-2D-2-Worker-Hardening-Review-20261218-100644.zip`.
+
+# 2026-12-18 — Phase 2D-2 Consolidated Corrections and Final Verification
+- Corrected lifecycle locking/cleanup, progress cancellation conflicts, cancellation ownership and retry interruption, empty-selection cancellation races, guided-stage skipped progress, production-floor authorization, cross-platform path kinds, UTF-8 byte limits, and permanent persistence-error classification.
+- Added regressions for blocked SQLite shutdown, terminal operation lock release, cancellation races/retry interruption, suite/guided permanent progress-write failures, path and environment validation, 5/50/150-case persistence behavior, guided stage progress, lifespan exception cleanup, and Unicode persistence errors.
+- Final verification via `.venv`: full suite 1,026 passed, 1 skipped (Windows symlink creation unavailable); Ruff and formatting passed; compileall passed; architecture/SQL scan found no new upward imports or SQLite calls outside the data layer; CRLF-aware diff check passed.
+- Files: all cumulative uncommitted Phase 2D-1 and 2D-2 paths listed in `.ai/HANDOFF.md`. Branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `c22fdb2304e869adb6ea6def96d39c5135b3b818`; no staging, commit, push, reset, clean, or stash.
+- Review ZIP: created outside the repository at `E:\APIScope`; full inventory and known limitations are recorded in `.ai/HANDOFF.md`.
+
 # 2026-12-17 — Phase 2C-2 Final Guided Workspace Correction
 - Added trusted `approval_workspace_root` to guided options: web uses configured base_dir, CLI uses invocation cwd, and direct callers use explicit root or safe cwd fallback; contract containment remains enforced.
 - Guided review warning now reports the count of AI proposals still unapproved. Tests cover Stage 3 approval, Stage 4 compilation, Stage 5 fixtures, unchanged source plan, preview-only execution, and external contract rejection.
@@ -197,3 +211,22 @@
 - Added canonical SHA-256 plan/scenario/contract fingerprints and SQLite-backed approval service with expiration, revocation, pseudonymous actors, stale checks, fail-closed AI proposal overlays, and safe contract path resolution.
 - Added `tests/unit/test_planning_approval.py`. Verification via `.venv`: `ruff check .` passed; `ruff format --check .` passed (217 files); `pytest tests -q` passed (938 passed, 0 warnings). Stage 2C-2 web/dashboard/workflow integration remains outstanding; contract references are interpreted as workspace-root relative paths (absolute in-root paths are accepted).
 - Files: connection.py, repositories.py, planning/service.py, new planning/approval_service.py, new test_planning_approval.py, REPORT.md, HANDOFF.md.
+# 2026-12-18 — Phase 2D-1 SQLite Job Persistence Foundation
+- Added `JobRecord`, job lifecycle/error contracts, `jobs`/`job_events` schema and indexes, queue creation/claiming, cancellation, completion/failure, progress, replay, recovery, and explicit terminal/event retention in `repositories.py`.
+- Added focused file-backed tests for schema readiness, lifecycle, cancellation ordering, concurrent claims, queue capacity, and `ON DELETE SET NULL` with FK enforcement.
+- Verification: focused job tests 5 passed; full `pytest tests -q` 981 passed in 131.36s; Ruff passed; format check passed (219 files); `git diff --check` passed.
+- Files: `src/apiscope/data/repositories.py`, `tests/unit/test_job_repository.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `c22fdb2304e869adb6ea6def96d39c5135b3b818`; unstaged and uncommitted.
+- Deferred: no worker/API/SSE implementation. Broader required edge-case coverage (event pruning/replay boundaries, recovery/pruning age cap, injected rollback failures, and capacity concurrency) is not yet present in tests; data-layer validation does not sanitize caller-provided error strings.
+# 2026-12-18 — Phase 2D-1 Consolidated Corrections
+- Corrected job event integrity, atomic failure and completion with optional run attachment, canonical `ExecutionMode` safety values, typed job payload allowlists, monotonic progress totals, and fail-closed event retention; added the queue claim index and consistent SQLite error wrapping.
+- Expanded focused tests for concurrent queue capacity and cancellation/failure, recovery rollback, pruning, event retention/boundaries, payload validation, progress event restrictions, run FK attachment, and transaction rollback.
+- Verification pending final batch in this correction turn.
+- Files: `src/apiscope/data/repositories.py`, `tests/unit/test_job_repository.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`; review archive will be written to the repository parent as specified.
+- Branch/HEAD retained: `feat/v1-phase-2b-auth-csrf-mutation` / `c22fdb2304e869adb6ea6def96d39c5135b3b818`; no Git history operations.
+- Final correction verification: focused job tests 15 passed; full `pytest tests -q` 991 passed in 151.08s; Ruff check passed; format check passed (219 files); compileall passed; CRLF-aware diff check passed. Architecture/layering checks are not configured in repository CI.
+# 2026-12-18 — Phase 2D-2 Background Job Execution
+- Added a single daemon JobManager worker per canonical file-backed DB path, SQLite FIFO consumption, wake/polling, operator cancellation signals, guarded lifecycle and bounded lingering shutdown; wired startup recovery/pruning into FastAPI lifespan.
+- Added cooperative `JobCanceledError`, RunService case progress/abort and owned-executor cleanup, GuidedWorkflowService stage callbacks/abort, and extracted the safe suite loader into core.
+- Worker revalidates paths and current safety permissions, checks current planning fingerprints/approval storage, isolates guided artifacts, forces offline/no-AI preview, persists bounded summaries and run references, and retries only transient terminal writes.
+- Verification: focused execution/lifespan batch 113 passed; full `pytest tests -q` 1005 passed in 152.82s; Ruff and format checks passed (225 files); compileall and architecture/layering scan passed; CRLF-aware diff check passed. Known run-save/completion crash window and single-process worker limitation are documented in HANDOFF; HTTP job APIs remain Phase 2D-3.
+- Files include new cancellation/suite-loader/jobs modules and manager/lifespan/service tests, plus updates to executor, RunService, GuidedWorkflowService, web app, and this documentation. Original uncommitted Phase 2D-1 files are retained in the cumulative review archive.

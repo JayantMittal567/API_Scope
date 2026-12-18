@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from apiscope.definitions.environment import Environment
 
 from apiscope.core.assertions.engine import AssertionEngine
+from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.config import AppConfig
 from apiscope.core.contracts import (
     AssertionEngineProtocol,
@@ -100,6 +102,7 @@ class RunService:
         max_run_duration_seconds: float = 300.0,
         safety_policy: ExecutionSafetyPolicy | None = None,
         config: AppConfig | None = None,
+        sleep_func: Callable[[float], None] = time.sleep,
     ) -> None:
         """Initialize RunService with pluggable execution dependencies.
 
@@ -117,10 +120,20 @@ class RunService:
                 the default RequestExecutor so it is not re-loaded from the
                 environment.
         """
-        self._executor = executor or RequestExecutor(config=config)
-        self._resolver = resolver or VariableResolver()
-        self._assertion_engine = assertion_engine or AssertionEngine()
-        self._extractor = extractor or Extractor()
+        self._owns_executor = executor is None
+        self._executor = (
+            RequestExecutor(config=config, sleep_func=sleep_func)
+            if executor is None
+            else executor
+        )
+        try:
+            self._resolver = resolver or VariableResolver()
+            self._assertion_engine = assertion_engine or AssertionEngine()
+            self._extractor = extractor or Extractor()
+        except Exception:
+            if self._owns_executor:
+                self._executor.close()
+            raise
         self._clock = clock or (lambda: datetime.now(UTC))
         self._id_generator = id_generator or (lambda: str(uuid.uuid4()))
         self._correlation_id_generator = correlation_id_generator or (
@@ -242,6 +255,9 @@ class RunService:
         include_proposed: bool = False,
         allow_mutation: bool | None = None,
         safety_policy: ExecutionSafetyPolicy | None = None,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> RunResult:
         """Execute a test collection across environments and parameter datasets.
 
@@ -322,6 +338,12 @@ class RunService:
             sequences = [(idx, dict(row)) for idx, row in enumerate(data_rows)]
 
         all_case_results: list[CaseResult] = []
+        resolved_total = len(tests_to_run) * len(sequences)
+
+        def record_case(result: CaseResult) -> None:
+            all_case_results.append(result)
+            if on_progress is not None:
+                on_progress(len(all_case_results), resolved_total, result.test_name)
 
         # 4. Execute test sequences with strict row variable isolation
         for row_index, row_vars in sequences:
@@ -341,6 +363,8 @@ class RunService:
             failed_chain_variables: set[str] = set()
 
             for test_def in tests_to_run:
+                if should_abort is not None and should_abort():
+                    raise JobCanceledError("Job cancellation requested")
                 # 4.0. Governance enforcement on proposed tests (FR-54)
                 if (
                     test_def.status == DefinitionStatus.PROPOSED
@@ -349,7 +373,7 @@ class RunService:
                     for var in test_def.extract:
                         if var not in runtime_vars:
                             failed_chain_variables.add(var)
-                    all_case_results.append(
+                    record_case(
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -389,7 +413,7 @@ class RunService:
                     for var in test_def.extract:
                         if var not in runtime_vars:
                             failed_chain_variables.add(var)
-                    all_case_results.append(
+                    record_case(
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -434,7 +458,7 @@ class RunService:
                         for var in test_def.extract:
                             if var not in runtime_vars:
                                 failed_chain_variables.add(var)
-                        all_case_results.append(
+                        record_case(
                             CaseResult(
                                 test_name=test_def.name,
                                 module=test_def.module,
@@ -468,7 +492,7 @@ class RunService:
                         for var in test_def.extract:
                             if var not in runtime_vars:
                                 failed_chain_variables.add(var)
-                        all_case_results.append(
+                        record_case(
                             CaseResult(
                                 test_name=test_def.name,
                                 module=test_def.module,
@@ -530,7 +554,7 @@ class RunService:
                     for var in test_def.extract:
                         if var not in runtime_vars:
                             failed_chain_variables.add(var)
-                    all_case_results.append(
+                    record_case(
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -565,6 +589,8 @@ class RunService:
                 # 4.4. Execute HTTP Request via RequestExecutor
                 try:
                     response = self._executor.execute(http_request)
+                except JobCanceledError:
+                    raise
                 except Exception as exc:
                     sanitized_err = self._mask_text(
                         str(exc), self._get_secret_values(known_secrets, runtime_vars)
@@ -573,7 +599,7 @@ class RunService:
                     for var in test_def.extract:
                         if var not in runtime_vars:
                             failed_chain_variables.add(var)
-                    all_case_results.append(
+                    record_case(
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -669,7 +695,7 @@ class RunService:
                     self._get_secret_values(known_secrets, runtime_vars),
                 )[:4096]
 
-                all_case_results.append(
+                record_case(
                     CaseResult(
                         test_name=test_def.name,
                         module=test_def.module,
@@ -710,6 +736,8 @@ class RunService:
                 )
 
         # 5. Compile aggregate RunResult
+        if on_progress is not None and resolved_total == 0:
+            on_progress(resolved_total, resolved_total, "completed")
         finished_at = self._clock()
         duration_ms = max(0.0, (finished_at - started_at).total_seconds() * 1000.0)
 
@@ -733,6 +761,11 @@ class RunService:
             skipped_tests=skipped_count,
             results=all_case_results,
         )
+
+    def close(self) -> None:
+        """Close the internally owned request executor, if any."""
+        if self._owns_executor:
+            self._executor.close()
 
     def dry_run(
         self,

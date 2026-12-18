@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.config import AppConfig, get_config
 from apiscope.core.exceptions import (
     InvalidRequestError,
@@ -615,6 +616,8 @@ class RequestExecutor:
                 request
             )
         except Exception as exc:
+            if isinstance(exc, JobCanceledError):
+                raise
             mark_dispatch_evidence(exc, False)
             raise
 
@@ -678,6 +681,8 @@ class RequestExecutor:
                 try:
                     resolved_url = urllib.parse.urljoin(current_url, location)
                 except Exception as exc:
+                    if isinstance(exc, JobCanceledError):
+                        raise
                     raise mark_dispatch_evidence(
                         InvalidRequestError(
                             f"Malformed redirect Location header '{location}': {exc}"
@@ -690,6 +695,8 @@ class RequestExecutor:
                     parsed_next = urllib.parse.urlsplit(resolved_url)
                     next_scheme = (parsed_next.scheme or "").lower()
                 except Exception as exc:
+                    if isinstance(exc, JobCanceledError):
+                        raise
                     raise mark_dispatch_evidence(
                         InvalidRequestError(
                             f"Malformed redirect URL '{_sanitize_url(resolved_url)}': "
@@ -724,6 +731,8 @@ class RequestExecutor:
                 try:
                     self.policy.validate_url(resolved_url)
                 except Exception as exc:
+                    if isinstance(exc, JobCanceledError):
+                        raise
                     mark_dispatch_evidence(exc, True)
                     raise
 
@@ -783,6 +792,8 @@ class RequestExecutor:
                         can_retry=hop_can_retry,
                     )
                 except Exception as exc:
+                    if isinstance(exc, JobCanceledError):
+                        raise
                     mark_dispatch_evidence(exc, True)
                     raise
                 total_elapsed_ms += hop_elapsed
