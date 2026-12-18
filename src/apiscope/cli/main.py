@@ -1581,7 +1581,13 @@ def serve(
 
         import uvicorn
 
-        uvicorn.run(web_app, host=host, port=port, log_level="info")
+        uvicorn.run(
+            web_app,
+            host=host,
+            port=port,
+            log_level="info",
+            timeout_graceful_shutdown=2,
+        )
         raise typer.Exit(code=EXIT_OK)
 
     except typer.Exit:

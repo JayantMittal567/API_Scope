@@ -314,6 +314,10 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
       background: var(--primary);
       border-radius: 4px;
     }
+    .job-card { border:1px solid var(--border); border-radius:8px; padding:1rem; margin-top:0.75rem; background:var(--surface); }
+    .job-event-log { max-height:150px; overflow:auto; margin-top:0.65rem; padding-left:1.2rem; color:var(--text-muted); font-size:0.82rem; }
+    .progress-indeterminate { width:35%; animation:job-progress 1.4s ease-in-out infinite alternate; }
+    @keyframes job-progress { from { transform:translateX(0); } to { transform:translateX(180%); } }
     footer {
       text-align: center;
       padding: 2rem;
@@ -378,6 +382,348 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
       }
       return fetch(url, requestOptions);
     }
+  </script>
+  <script>
+  (() => {
+    const jobPanels = document.querySelectorAll("[data-job-panel]");
+    if (!jobPanels.length) return;
+    const terminalStatuses = ["COM" + "PLETED", "FAILED", "CANCELED"];
+    const streams = new Map();
+    const pollers = new Map();
+    const lastEventIds = new Map();
+    const eventLogs = new Map();
+    const statusOrder = { QUEUED: 0, RUNNING: 1, CANCELING: 2, CANCELED: 3, FAILED: 3, [terminalStatuses[0]]: 3 };
+    let authenticationExpired = false;
+
+    function parseEvent(event) {
+      try { return JSON.parse(event.data); } catch (_) { return null; }
+    }
+    function eventLogItem(job, eventData) {
+      if (!eventLogs.has(job.job_id)) eventLogs.set(job.job_id, []);
+      const log = eventLogs.get(job.job_id);
+      log.push(`${eventData.created_at || ""} ${eventData.message || eventData.event_type || "Update"}`.trim());
+      while (log.length > 30) log.shift();
+      return true;
+    }
+    function processJobEvent(id, eventData) {
+      const eventId = eventData && eventData.event_id;
+      if (!Number.isSafeInteger(eventId) || eventId <= 0) return false;
+      const last = lastEventIds.get(id) || 0;
+      if (eventId <= last) return false;
+      const accepted = eventLogItem({ job_id: id }, eventData);
+      if (!accepted) return false;
+
+      const jobs = window.apiScopeJobs;
+      const job = jobs && jobs.get(id);
+      if (!job) {
+        render();
+        lastEventIds.set(id, eventId);
+        return true;
+      }
+      let changed = false;
+      const currentStatus = statusOrder[job.status];
+      const eventStatus = statusOrder[eventData.status];
+      const isTerminal = terminalStatuses.includes(job.status);
+      const advancesStatus = !isTerminal && eventStatus !== undefined && eventStatus >= currentStatus;
+      const statusChanged = advancesStatus && eventData.status !== job.status;
+      if (statusChanged) {
+        job.status = eventData.status;
+        changed = true;
+      }
+
+      let progressAdvanced = false;
+      const data = eventData.data;
+      if (eventData.event_type === "PROGRESS" && data &&
+          Number.isSafeInteger(data.current) && data.current >= 0 &&
+          (data.total === null || (Number.isSafeInteger(data.total) && data.total >= 0))) {
+        const oldCurrent = Number.isSafeInteger(job.progress_current) && job.progress_current >= 0
+          ? job.progress_current : 0;
+        const oldTotal = job.progress_total;
+        let nextTotal = oldTotal;
+        if (oldTotal === null || oldTotal === undefined) {
+          if (Number.isSafeInteger(data.total) && data.total >= 0) nextTotal = data.total;
+          else nextTotal = null;
+        } else if (Number.isSafeInteger(data.total) && data.total >= oldTotal) {
+          nextTotal = data.total;
+        }
+        const validAgainstTotal = nextTotal === null ||
+          (nextTotal === 0 ? data.current === 0 : data.current <= nextTotal);
+        if (!isTerminal && data.current >= oldCurrent && validAgainstTotal) {
+          progressAdvanced = data.current > oldCurrent;
+          if (data.current !== job.progress_current) {
+            job.progress_current = data.current;
+            changed = true;
+          }
+          if (nextTotal !== oldTotal) {
+            job.progress_total = nextTotal;
+            changed = true;
+          }
+          if ((progressAdvanced || statusChanged) && typeof eventData.message === "string" &&
+              job.progress_message !== eventData.message) {
+            job.progress_message = eventData.message;
+            changed = true;
+          }
+        }
+      } else if (eventData.event_type !== "PROGRESS" && statusChanged && typeof eventData.message === "string" &&
+                 job.progress_message !== eventData.message) {
+        job.progress_message = eventData.message;
+        changed = true;
+      }
+      if (changed || accepted) render();
+      lastEventIds.set(id, eventId);
+      return true;
+    }
+    function applySnapshot(job) {
+      if (!job || !job.job_id) return;
+      const current = window.apiScopeJobs && window.apiScopeJobs.get(job.job_id);
+      if (current && current.updated_at && job.updated_at && job.updated_at < current.updated_at) return;
+      if (current && terminalStatuses.includes(current.status) && !terminalStatuses.includes(job.status)) return;
+      if (current && statusOrder[job.status] < statusOrder[current.status]) return;
+      if (!window.apiScopeJobs) window.apiScopeJobs = new Map();
+      window.apiScopeJobs.set(job.job_id, job);
+      render();
+    }
+    function appendSummary(container, job) {
+      const summary = job.result_summary;
+      if (summary) {
+        if (summary.run_id && /^[0-9a-f-]{36}$/i.test(summary.run_id)) {
+          const link = document.createElement("a");
+          link.href = `/runs/${encodeURIComponent(summary.run_id)}`;
+          link.textContent = "View test run";
+          link.className = "btn btn-secondary btn-sm";
+          container.appendChild(link);
+        }
+        const text = document.createElement("p");
+        text.textContent = summary.overall_status
+          ? `Workflow ${summary.overall_status}; ${summary.warning_count || 0} warnings, ${summary.error_count || 0} errors.`
+          : `Tests: ${summary.passed_tests || 0} passed, ${summary.failed_tests || 0} failed, ${summary.error_tests || 0} errors.`;
+        container.appendChild(text);
+        if (Array.isArray(summary.next_actions) && summary.next_actions.length) {
+          const actions = document.createElement("ul");
+          summary.next_actions.slice(0, 10).forEach(action => {
+            const item = document.createElement("li"); item.textContent = action; actions.appendChild(item);
+          });
+          container.appendChild(actions);
+        }
+      }
+      if (job.error_code) {
+        const error = document.createElement("p");
+        error.textContent = `${job.error_code}: ${job.error_message || "Job failed."}`;
+        container.appendChild(error);
+      }
+    }
+    function renderGroup(target, jobs, active) {
+      if (!target) return;
+      target.replaceChildren();
+      if (!jobs.length) {
+        const empty = document.createElement("p"); empty.className = "empty-state";
+        empty.textContent = active ? "No active background jobs." : "No recent background jobs.";
+        target.appendChild(empty); return;
+      }
+      jobs.forEach(job => {
+        const card = document.createElement("article"); card.className = "job-card";
+        const heading = document.createElement("div");
+        heading.style.cssText = "display:flex;justify-content:space-between;gap:1rem;align-items:center;flex-wrap:wrap";
+        const title = document.createElement("strong");
+        title.textContent = `${job.job_type === "suite_run" ? "Suite run" : "Guided preview"} · ${String(job.job_id).slice(0, 8)} · ${job.status}`;
+        heading.appendChild(title);
+        if (active) {
+          const cancel = document.createElement("button"); cancel.type = "button";
+          cancel.className = "btn btn-secondary btn-sm";
+          cancel.textContent = job.status === "CANCELING" ? "Canceling…" : "Cancel";
+          cancel.disabled = job.status === "CANCELING" || job.cancel_requested;
+          cancel.addEventListener("click", () => cancelJob(job.job_id, cancel)); heading.appendChild(cancel);
+        }
+        card.appendChild(heading);
+        const meta = document.createElement("p"); meta.style.color = "var(--text-muted)";
+        meta.textContent = `Submitted ${job.created_at || ""} · ${job.progress_message || (job.status === "QUEUED" ? "Waiting to start" : "")}`;
+        card.appendChild(meta);
+        const progress = document.createElement("div"); progress.className = "progress-bar";
+        const fill = document.createElement("div"); fill.className = "progress-fill";
+        if (job.progress_total === null) {
+          fill.classList.add("progress-indeterminate");
+          fill.setAttribute("aria-label", `${job.progress_current || 0} completed`);
+        } else if (job.progress_total > 0) {
+          fill.style.width = `${Math.min(100, Math.floor(job.progress_current * 100 / job.progress_total))}%`;
+          fill.setAttribute("aria-label", `${job.progress_current} of ${job.progress_total}`);
+        } else {
+          fill.style.width = "0%";
+        }
+        progress.appendChild(fill); card.appendChild(progress);
+        const count = document.createElement("small");
+        count.textContent = job.progress_total === null
+          ? `${job.progress_current || 0} completed`
+          : job.progress_total === 0 ? "No progress steps" : `${job.progress_current} / ${job.progress_total}`;
+        card.appendChild(count);
+        const results = document.createElement("div"); results.style.marginTop = ".5rem";
+        if (!active) appendSummary(results, job);
+        card.appendChild(results);
+        const log = document.createElement("ol"); log.className = "job-event-log"; log.dataset.jobLog = job.job_id;
+        (eventLogs.get(job.job_id) || []).forEach(message => { const item=document.createElement("li");item.textContent=message;log.appendChild(item); });
+        card.appendChild(log);
+        target.appendChild(card);
+      });
+    }
+    function render() {
+      if (!window.apiScopeJobs) return;
+      const values = [...window.apiScopeJobs.values()].sort((a,b) => (b.created_at || "").localeCompare(a.created_at || ""));
+      jobPanels.forEach(root => {
+        renderGroup(root.querySelector("[data-active-jobs]"), values.filter(j => ["QUEUED","RUNNING","CANCELING"].includes(j.status)), true);
+        renderGroup(root.querySelector("[data-recent-jobs]"), values.filter(j => terminalStatuses.includes(j.status)).slice(0,20), false);
+      });
+    }
+    async function readJson(response) {
+      let body = {}; try { body = await response.json(); } catch (_) {}
+      return { response, body };
+    }
+    function showAuthExpired() {
+      authenticationExpired = true;
+      streams.forEach(source => source.close()); streams.clear();
+      pollers.forEach(stop => stop()); pollers.clear();
+      jobPanels.forEach(root => { const note=root.querySelector("[data-job-auth-error]"); if(note) note.textContent="Your session expired. Sign in again to view job updates."; });
+    }
+    async function refreshList() {
+      if (authenticationExpired) return;
+      try {
+        const {response,body}=await readJson(await apiscopeFetch("/api/jobs?limit=20"));
+        if(response.status===401){showAuthExpired();return;}
+        if(!response.ok) return;
+        if(!window.apiScopeJobs) window.apiScopeJobs=new Map();
+        const returned=new Set();
+        [...(body.active||[]),...(body.recent||[])].forEach(job=>{returned.add(job.job_id);applySnapshot(job);});
+        for(const id of [...window.apiScopeJobs.keys()]) if(!returned.has(id)) window.apiScopeJobs.delete(id);
+        render();
+        (body.active||[]).forEach(job=>connect(job.job_id));
+        streams.forEach((source,id)=>{const job=window.apiScopeJobs.get(id);if(!job||!["QUEUED","RUNNING","CANCELING"].includes(job.status)){source.close();streams.delete(id);}});
+      } catch (_) { /* A later page refresh or per-job poll will recover. */ }
+    }
+    async function refreshJob(id) {
+      const {response,body}=await readJson(await apiscopeFetch(`/api/jobs/${encodeURIComponent(id)}`));
+      if(response.status===401){showAuthExpired();return null;}
+      if(response.status===404){
+        if(window.apiScopeJobs) window.apiScopeJobs.delete(id); render();
+        jobPanels.forEach(root=>{const note=root.querySelector("[data-job-auth-error]");if(note)note.textContent="A job is no longer available and was removed from this view.";});
+        return null;
+      }
+      if(response.ok){applySnapshot(body);return body;}
+      throw Object.assign(new Error("Job status is temporarily unavailable"),{status:response.status,headers:response.headers});
+    }
+    async function recoverEvents(id) {
+      let cursor=lastEventIds.get(id)||0;
+      const maxPages=7;
+      for(let pageNumber=0;pageNumber<maxPages;pageNumber++){
+        const {response,body}=await readJson(await apiscopeFetch(`/api/jobs/${encodeURIComponent(id)}/events?after_event_id=${cursor}&limit=100`));
+        if(response.status===401){showAuthExpired();return {complete:false};}
+        if(response.status===404){await refreshJob(id);return {complete:true};}
+        if(!response.ok)throw Object.assign(new Error("Job event history is temporarily unavailable"),{status:response.status,headers:response.headers});
+        if(body.history_incomplete){
+          jobPanels.forEach(root=>{const note=root.querySelector("[data-job-history-note]");if(note)note.textContent="Earlier events were pruned. Showing current status and recent events.";});
+          await refreshJob(id);
+        }
+        const events=Array.isArray(body.events)?body.events.slice().sort((a,b)=>a.event_id-b.event_id):[];
+        const pageCursor=cursor;
+        for(const event of events){
+          if(processJobEvent(id,event))cursor=lastEventIds.get(id)||cursor;
+        }
+        if(Number.isSafeInteger(body.next_after_event_id)&&body.next_after_event_id!==cursor)return {complete:false};
+        if(events.length===0)return {complete:true};
+        if(cursor<=pageCursor)return {complete:false};
+        if(events.length<100)return {complete:true};
+      }
+      return {complete:false};
+    }
+    function startPolling(id, initialDelay=2000) {
+      if(pollers.has(id)||authenticationExpired)return;
+      let stopped=false; const stop=()=>{stopped=true;}; pollers.set(id,stop);
+      (async()=>{
+        let delay=initialDelay;
+        while(!stopped&&!authenticationExpired){
+          try{
+            const job=await refreshJob(id); if(!job)return;
+            const recovery=await recoverEvents(id);
+            if(terminalStatuses.includes(job.status)&&recovery.complete){pollers.delete(id);await refreshList();return;}
+            delay=initialDelay;
+          }catch(error){
+            if(error.status===401){showAuthExpired();return;}
+            if(error.status===404){await refreshJob(id);return;}
+            if(error.status===429){const seconds=Number(error.headers.get("Retry-After"))||5;delay=Math.max(2000,seconds*1000);}
+            else delay=Math.min(30000,Math.max(2000,delay*2));
+          }
+          await new Promise(resolve=>setTimeout(resolve,delay));
+        }
+        pollers.delete(id);
+      })();
+    }
+    function connect(id) {
+      if(streams.has(id)||pollers.has(id)||authenticationExpired||document.hidden)return;
+      const cursor=lastEventIds.get(id)||0;
+      const cursorQuery=cursor>0?`?after_event_id=${cursor}`:"";
+      const source=new EventSource(`/api/jobs/${encodeURIComponent(id)}/events/stream${cursorQuery}`); streams.set(id,source);
+      source.addEventListener("job_event",event=>{const data=parseEvent(event);if(data)processJobEvent(id,data);});
+      source.addEventListener("job_snapshot",event=>applySnapshot(parseEvent(event)));
+      source.addEventListener("history_incomplete",()=>{recoverEvents(id).then(()=>refreshJob(id));});
+      source.addEventListener("job_done",event=>{
+        source.close();streams.delete(id);const job=parseEvent(event);if(job)applySnapshot(job);refreshList();
+      });
+      source.addEventListener("stream_error",event=>{
+        source.close();streams.delete(id);const data=parseEvent(event);
+        if(data&&data.code==="authentication_expired"){showAuthExpired();return;}
+        startPolling(id, data&&data.code==="stream_expired"?2000:5000);
+      });
+      source.onerror=()=>setTimeout(()=>{
+        if(source.readyState!==EventSource.OPEN&&streams.get(id)===source){source.close();streams.delete(id);startPolling(id,5000);}
+      },1500);
+    }
+    if(window.__API_SCOPE_JOB_TEST_HOOKS__===true){
+      window.apiScopeJobTestHooks={applySnapshot,connect,processJobEvent,recoverEvents,lastEventIds,streams};
+    }
+    async function cancelJob(id,button) {
+      button.disabled=true;
+      try{
+        const {response,body}=await readJson(await apiscopeFetch(`/api/jobs/${encodeURIComponent(id)}/cancel`,{method:"POST"}));
+        if(response.status===401){showAuthExpired();return;}
+        if(response.status===409){await refreshJob(id);return;}
+        if(response.ok){applySnapshot(body);await refreshList();return;}
+        button.disabled=false;
+      }catch(_){button.disabled=false;}
+    }
+    async function submitBackground(button,url,payload,messageNode) {
+      if(button.disabled)return; button.disabled=true;
+      if(messageNode)messageNode.textContent="Submitting background job…";
+      try{
+        const {response,body}=await readJson(await apiscopeFetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}));
+        if(response.status===401){showAuthExpired();throw new Error("Authentication required");}
+        if(!response.ok)throw new Error(body.error||`Submission failed (${response.status})`);
+        if(!window.apiScopeJobs)window.apiScopeJobs=new Map();applySnapshot(body);connect(body.job_id);
+        if(messageNode)messageNode.textContent="Background job queued. You can leave this page; progress will be restored when you return.";
+      }catch(error){if(messageNode)messageNode.textContent=error.message||"Background submission failed.";}
+      finally{button.disabled=false;}
+    }
+    window.submitSuiteBackground=function(){
+      const form=document.getElementById("trigger-form");if(!form)return;
+      submitBackground(document.getElementById("background-run-button"),"/api/jobs/suite-run",{
+        suite_path:form.elements.suite_path.value.trim(),
+        env_file:form.elements.env_file.value.trim()||null,
+        module:form.elements.module.value.trim()||null
+      },document.getElementById("trigger-msg"));
+    };
+    window.submitGuidedBackground=function(){
+      const form=document.getElementById("guided-form");if(!form)return;
+      submitBackground(document.getElementById("guided-background-button"),"/api/jobs/guided-preview",{
+        spec_path:form.elements.spec_path.value.trim(),repo_path:form.elements.repo_path.value.trim()||null,
+        target_origin:form.elements.target_origin.value.trim()||null,
+        environment_name:form.elements.environment_name.value.trim()||null,
+        allow_mutation:form.elements.allow_mutation.checked,
+        confirm_isolated_env:form.elements.confirm_isolated_env.checked
+      },document.getElementById("guided-background-message"));
+    };
+    document.addEventListener("visibilitychange",()=>{
+      if(document.hidden){streams.forEach(source=>source.close());streams.clear();}
+      else refreshList();
+    });
+    refreshList();
+    setInterval(()=>{if(!document.hidden&&!authenticationExpired)refreshList();},15000);
+  })();
   </script>
 </body>
 </html>
@@ -602,7 +948,7 @@ _GUIDED_TEMPLATE = """{% extends "base.html" %}
 
 <div class="card">
   <div class="card-title">Configure Analysis &amp; Execution Preview</div>
-  <form method="POST" action="/api/guided/run">
+  <form id="guided-form" method="POST" action="/api/guided/run">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap:1rem; margin-bottom:1rem;">
       <div class="form-group">
@@ -638,9 +984,21 @@ _GUIDED_TEMPLATE = """{% extends "base.html" %}
       </label>
     </div>
 
-    <button type="submit" class="btn btn-primary">Run Offline Analysis &amp; Preview</button>
+    <div style="display:flex; gap:.6rem; flex-wrap:wrap; align-items:center;">
+      <button type="submit" class="btn btn-primary">Run Offline Analysis &amp; Preview</button>
+      <button id="guided-background-button" type="button" class="btn btn-secondary" onclick="submitGuidedBackground()">Run Preview in Background</button>
+      <span id="guided-background-message" role="status" aria-live="polite"></span>
+    </div>
   </form>
 </div>
+
+<section class="card" data-job-panel aria-label="Background jobs">
+  <div class="card-title">Active / Recent Jobs</div>
+  <p data-job-auth-error role="status" aria-live="polite"></p>
+  <p data-job-history-note role="status" aria-live="polite"></p>
+  <h3>Active</h3><div data-active-jobs><div class="empty-state">Loading jobs…</div></div>
+  <h3 style="margin-top:1rem;">Recent</h3><div data-recent-jobs><div class="empty-state">Loading jobs…</div></div>
+</section>
 
 <div class="card">
   <div class="card-title">Workflow Lifecycle Stages</div>
@@ -1151,10 +1509,21 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
       <button type="button" class="btn btn-primary" onclick="submitRun()">
         Run Suite
       </button>
+      <button id="background-run-button" type="button" class="btn btn-secondary" onclick="submitSuiteBackground()">
+        Run in Background
+      </button>
       <div id="trigger-msg" style="font-size:0.9rem; font-weight:500;"></div>
     </div>
   </form>
 </div>
+
+<section class="card" data-job-panel aria-label="Background jobs">
+  <div class="card-title">Active / Recent Jobs</div>
+  <p data-job-auth-error role="status" aria-live="polite"></p>
+  <p data-job-history-note role="status" aria-live="polite"></p>
+  <h3>Active</h3><div data-active-jobs><div class="empty-state">Loading jobs…</div></div>
+  <h3 style="margin-top:1rem;">Recent</h3><div data-recent-jobs><div class="empty-state">Loading jobs…</div></div>
+</section>
 
 {% if trends and trends.points %}
 <div class="card">

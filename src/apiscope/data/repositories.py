@@ -1148,6 +1148,17 @@ class JobRepository:
             )
             return JobEventPage(events, row[0] > 0 and after_event_id < row[0])
 
+    def latest_event_id(self, job_id: str) -> int | None:
+        """Return the latest retained event ID for a job, or None if missing."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT (SELECT MAX(event_id) FROM job_events WHERE job_id=j.job_id) FROM jobs j WHERE j.job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return int(row[0]) if row[0] is not None else 0
+
     def recover_interrupted_jobs(self, now: datetime | None = None) -> int:
         stamp = _job_timestamp(now)
         with self._connection() as conn:

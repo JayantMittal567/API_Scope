@@ -100,6 +100,7 @@ from apiscope.web.data_loader import (
     get_trust_data,
     resolve_planning_plan_path,
 )
+from apiscope.web.jobs import create_jobs_router
 from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
     generate_login_csrf_tokens,
@@ -444,6 +445,7 @@ def create_web_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         """Initialize persistence and the single-process SQLite job worker."""
         _app.state.job_manager = None
+        _app.state.shutting_down = False
         try:
             initialize_database(cfg.db_path)
         except (sqlite3.Error, OSError) as exc:
@@ -467,6 +469,7 @@ def create_web_app(
         try:
             yield
         finally:
+            _app.state.shutting_down = True
             manager = getattr(_app.state, "job_manager", None)
             if manager is not None:
                 try:
@@ -480,6 +483,7 @@ def create_web_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+    app.include_router(create_jobs_router(cfg))
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request, next: str = "/") -> Response:

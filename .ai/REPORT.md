@@ -1,3 +1,15 @@
+# 2026-12-18 — Phase 2D-3 Consolidated Corrections
+- Fixed live SSE progress updates and guarded dashboard status/progress against stale, malformed, or terminal-regressing events.
+- Applied the guided worker's server/request production floor before persistence; blank environments and mutation requests without confirmation are rejected.
+- Added cursor-aware EventSource reconnects, bounded paginated history recovery, a Node behavior harness, and HTTP/API/SSE regressions; focused batch: 67 passed.
+- Final gate: 1,055 passed, 1 skipped in 109.89s; Ruff, formatting (227 files), compileall, and CRLF-aware diff check passed. Corrected cumulative ZIP: `E:\APIScope\ApiScope-Phase-2D-3-Corrected-Review-20261218-171746.zip`.
+
+# 2026-12-18 — Phase 2D-3 Background Jobs API and Dashboard
+- Added authenticated suite/guided job submission, operator-wide status/history/cancel APIs, strict cursors and bounded SSE replay with terminal-event draining.
+- Added shared Runs/Guided background controls, active/recent panels, safe DOM event rendering, reconnect/polling recovery, and a finite Uvicorn shutdown timeout.
+- Final gate: 1,043 passed, 1 skipped (Windows symlink creation unavailable); Ruff, formatting, compileall, and CRLF-aware diff check passed.
+- Cumulative review ZIP: `E:\APIScope\ApiScope-Phase-2D-3-Review-20261218-163607.zip`; created outside the repository. No stage, commit, push, reset, clean, or stash.
+
 # 2026-12-18 — Targeted Phase 2D-2 Worker Read Hardening
 - Added bounded retries for transient post-claim and cancellation-conflict `get_job()` reads; permanent errors are not retried, and retry waits stop promptly on shutdown.
 - Exhausted post-claim reads are logged, leave the claimed row RUNNING for startup recovery, clean active-job registration, and stop the worker from claiming another job; verified retry success executes once and cancellation remains cooperative.

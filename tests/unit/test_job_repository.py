@@ -252,6 +252,16 @@ def test_events_retention_boundary_and_interleaving(repo):
         repo.append_event(running.job_id, "INFO", "must fail")
 
 
+def test_latest_event_id_is_job_scoped_and_handles_missing_jobs(repo):
+    first = create(repo)
+    second = create(repo)
+    first_event = repo.append_event(first.job_id, "INFO", "first event")
+    second_event = repo.append_event(second.job_id, "INFO", "second event")
+    assert repo.latest_event_id(first.job_id) == first_event
+    assert repo.latest_event_id(second.job_id) == second_event
+    assert repo.latest_event_id("00000000-0000-0000-0000-000000000000") is None
+
+
 def test_failure_and_recovery(repo):
     running = repo.claim_next_queued() if create(repo) else None
     assert repo.fail_job(running.job_id, "worker_error", "safe").status == "FAILED"
