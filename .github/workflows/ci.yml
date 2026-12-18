@@ -62,12 +62,14 @@ jobs:
           custom="apiscope-custom-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           sentinel="phase1a-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cookiejar=""
+          login_html=""
           dump_logs() {
             docker ps -a --filter "name=${custom}" --format '{{.Names}}' | while read -r c; do docker logs "$c" || true; docker inspect --format='{{.State.Health.Status}}' "$c" || true; done
             docker compose -p "$project" logs || true
           }
           cleanup() {
             [[ -z "$cookiejar" ]] || rm -f "$cookiejar"
+            [[ -z "$login_html" ]] || rm -f "$login_html"
             docker rm -f "$custom" >/dev/null 2>&1 || true
             docker compose -p "$project" down -v --remove-orphans || true
           }
@@ -91,7 +93,30 @@ jobs:
           api_status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/health)
           test "$api_status" = 401
           cookiejar=$(mktemp)
-          login_status=$(curl -sS -c "$cookiejar" -o /dev/null -w '%{http_code}' -X POST --data-urlencode "password=$APISCOPE_AUTH_PASSWORD" http://127.0.0.1:18000/login)
+          login_html=$(mktemp)
+          login_page_status=$(curl -sS -c "$cookiejar" -o "$login_html" -w '%{http_code}' http://127.0.0.1:18000/login)
+          test "$login_page_status" = 200
+          csrf_token=$(python - "$login_html" <<'PY'
+          import sys
+          from html.parser import HTMLParser
+
+          class LoginTokenParser(HTMLParser):
+              token = None
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "input" and attrs.get("name") == "csrf_token":
+                      self.token = attrs.get("value")
+
+          parser = LoginTokenParser()
+          with open(sys.argv[1], encoding="utf-8") as page:
+              parser.feed(page.read())
+          if not parser.token:
+              raise SystemExit("login page did not contain a CSRF token")
+          print(parser.token)
+          PY
+          )
+          login_status=$(curl -sS -b "$cookiejar" -c "$cookiejar" -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18000' -H "X-CSRF-Token: $csrf_token" --data-urlencode "password=$APISCOPE_AUTH_PASSWORD" http://127.0.0.1:18000/login)
           test "$login_status" = 303
           api_status=$(curl -sS -b "$cookiejar" -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/health)
           test "$api_status" = 404
