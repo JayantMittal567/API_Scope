@@ -116,7 +116,7 @@ jobs:
           print(parser.token)
           PY
           )
-          login_status=$(curl -sS -b "$cookiejar" -c "$cookiejar" -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18000' -H "X-CSRF-Token: $csrf_token" --data-urlencode "password=$APISCOPE_AUTH_PASSWORD" http://127.0.0.1:18000/login)
+          login_status=$(curl -sS -b "$cookiejar" -c "$cookiejar" -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18000' -H "X-CSRF-Token: $csrf_token" --data-urlencode "csrf_token=$csrf_token" --data-urlencode "password=$APISCOPE_AUTH_PASSWORD" http://127.0.0.1:18000/login)
           test "$login_status" = 303
           api_status=$(curl -sS -b "$cookiejar" -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/health)
           test "$api_status" = 404
