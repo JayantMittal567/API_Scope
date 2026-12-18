@@ -26,7 +26,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
 from apiscope.cli.main import app as cli_app
@@ -53,6 +52,7 @@ from apiscope.definitions.models import (
     TestRequestDefinition,
 )
 from apiscope.web.app import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 runner = CliRunner()
 
@@ -173,6 +173,83 @@ def test_scenario_08_mutation_allowed_under_authorized_policy_in_non_prod() -> N
     result = policy.evaluate(request=post_req, environment=env)
     assert result.permitted is True
     assert result.risk == OperationRisk.MUTATING
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "allowed"),
+    [
+        ("GET", "https://api.example.com/users", True),
+        ("POST", "https://api.example.com/users", True),
+        ("PUT", "https://api.example.com/users/1", True),
+        ("PATCH", "https://api.example.com/users/1", True),
+        ("DELETE", "https://api.example.com/users/1", False),
+        ("GET", "https://api.example.com/reset", False),
+    ],
+)
+def test_independent_mutation_permission_keeps_destructive_and_unknown_blocked(
+    method: str, url: str, allowed: bool
+) -> None:
+    policy = ExecutionSafetyPolicy(
+        mode=ExecutionMode.PERMIT_MUTATIONS,
+        allow_mutations=True,
+        allow_destructive=False,
+    )
+    result = policy.evaluate(request=HttpRequest(method=method, url=url))
+    assert result.permitted is allowed
+
+
+def test_independent_mutation_permission_still_blocks_unknown_operations() -> None:
+    policy = ExecutionSafetyPolicy(allow_mutations=True, allow_destructive=True)
+    definition = TestDefinition(
+        name="Unknown Method",
+        module="test",
+        request=TestRequestDefinition(
+            method="PURGE_CUSTOM",  # type: ignore[arg-type]
+            url="https://api.example.com/users",
+        ),
+    )
+    result = policy.evaluate(test_def=definition)
+    assert not result.permitted
+    assert result.risk == OperationRisk.UNKNOWN
+
+
+def test_destructive_permission_independent_from_mutation_permission() -> None:
+    mutation_only = ExecutionSafetyPolicy(allow_mutations=True, allow_destructive=False)
+    explicit_destructive = ExecutionSafetyPolicy(
+        allow_mutations=False, allow_destructive=True
+    )
+    post = HttpRequest(method=HttpMethod.POST, url="https://api.example.com/users")
+    delete = HttpRequest(
+        method=HttpMethod.DELETE, url="https://api.example.com/users/1"
+    )
+
+    assert mutation_only.evaluate(request=post).permitted
+    assert not mutation_only.evaluate(request=delete).permitted
+    assert not explicit_destructive.evaluate(request=post).permitted
+    assert explicit_destructive.evaluate(request=delete).permitted
+
+
+def test_independent_policy_clone_preserves_and_changes_permissions() -> None:
+    policy = ExecutionSafetyPolicy(allow_mutations=True, allow_destructive=False)
+    same = policy.clone()
+    destructive = policy.clone(allow_destructive=True)
+    read_only = ExecutionSafetyPolicy.read_only().clone()
+
+    assert same.allow_mutations and not same.allow_destructive
+    assert destructive.allow_mutations and destructive.allow_destructive
+    assert not read_only.allow_mutations and not read_only.allow_destructive
+
+
+@pytest.mark.parametrize(
+    "mode", [ExecutionMode.PERMIT_MUTATIONS, ExecutionMode.PERMIT_ALL]
+)
+def test_legacy_modes_still_infer_destructive_permission(mode: ExecutionMode) -> None:
+    policy = ExecutionSafetyPolicy(mode=mode, allow_mutations=True)
+    result = policy.evaluate(
+        request=HttpRequest(method=HttpMethod.DELETE, url="https://api.example.com/x")
+    )
+    assert policy.allow_destructive
+    assert result.permitted
 
 
 def test_scenario_08_mutation_strictly_blocked_in_production_environment() -> None:

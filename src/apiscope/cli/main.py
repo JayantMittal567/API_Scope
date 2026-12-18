@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import sqlite3
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -40,6 +42,7 @@ from apiscope.analysis.zombie_service import (
 )
 from apiscope.compiler.service import TestPlanCompiler
 from apiscope.contract.service import ContractAnalysisService
+from apiscope.core.config import load_config, resolve_serve_settings
 from apiscope.core.exceptions import (
     ApiScopeError,
     ConfigurationError,
@@ -50,13 +53,18 @@ from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
-from apiscope.data.repositories import RunRepository
+from apiscope.data.repositories import (
+    PlanningApprovalRepository,
+    RunRepository,
+    check_database_readiness,
+)
 from apiscope.definitions.collection import (
     TestCollection,
     load_collection,
     validate_safe_path,
 )
 from apiscope.definitions.environment import Environment, load_environment
+from apiscope.definitions.models import DefinitionStatus
 from apiscope.definitions.yaml_loader import load_test_definition
 from apiscope.execution import WorkflowExecutionService
 from apiscope.execution.models import WorkflowDryRunReport, WorkflowExecutionResult
@@ -77,6 +85,8 @@ from apiscope.orchestration import (
     GuidedWorkflowService,
     StageStatus,
 )
+from apiscope.planning.approval_service import ApprovalError, PlanningApprovalService
+from apiscope.planning.models import ScenarioOrigin, TestPlan
 from apiscope.planning.service import TestPlanningService
 from apiscope.reports.report_service import ReportService
 from apiscope.trust import (
@@ -91,6 +101,56 @@ EXIT_OK: int = 0
 EXIT_TEST_FAILURE: int = 1
 EXIT_WARNINGS_STRICT: int = 2
 EXIT_TOOL_ERROR: int = 3
+
+
+def _resolve_cli_approval_db_path() -> Path | None:
+    """Resolve the shared approval database without creating a missing store."""
+    configured_path = os.getenv("APISCOPE_DB_PATH")
+    selected_path = (
+        Path(configured_path)
+        if configured_path is not None
+        else DashboardConfig().db_path
+    )
+    candidate = (
+        selected_path if selected_path.is_absolute() else Path.cwd() / selected_path
+    )
+    try:
+        return (
+            candidate.resolve()
+            if candidate.is_file() and check_database_readiness(candidate)
+            else None
+        )
+    except OSError:
+        return None
+
+
+def _cli_plan_with_approvals(plan_path: Path) -> TestPlan:
+    """Load a plan and overlay configured persistent approvals, failing closed."""
+    plan = TestPlanningService().load_plan(plan_path)
+    db_path = _resolve_cli_approval_db_path()
+    if db_path:
+        manager = None
+        try:
+            manager = DatabaseManager(db_path)
+            service = PlanningApprovalService(
+                PlanningApprovalRepository(manager),
+                Path.cwd().resolve(),
+            )
+            return service.apply_approvals(plan)
+        except (sqlite3.Error, OSError, ApprovalError, PathTraversalError):
+            typer.echo(
+                "Warning: approval storage unavailable; AI proposals remain blocked.",
+                err=True,
+            )
+        finally:
+            if manager is not None:
+                manager.close()
+    result = TestPlan.from_dict(plan.to_dict())
+    for scenario in result.scenarios:
+        if scenario.origin == ScenarioOrigin.AI_PROPOSED:
+            scenario.approval_status = DefinitionStatus.PROPOSED
+    return result
+
 
 app = typer.Typer(
     name="apiscope",
@@ -1387,27 +1447,30 @@ def health(
 @app.command()
 def serve(
     host: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--host",
-            help="Bind host (defaults to 127.0.0.1 for local safety)",
+            help="Bind host (defaults to 127.0.0.1, or APISCOPE_HOST)",
         ),
-    ] = "127.0.0.1",
+    ] = None,
     port: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--port",
             "-p",
-            help="Bind port (1-65535)",
+            help="Bind port 1-65535 (defaults to 8080, or APISCOPE_PORT)",
         ),
-    ] = 8080,
+    ] = None,
     db: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--db",
-            help="Path to SQLite history database",
+            help=(
+                "Path to SQLite history database "
+                "(defaults to .apiscope/history.db, or APISCOPE_DB_PATH)"
+            ),
         ),
-    ] = Path(".apiscope/history.db"),
+    ] = None,
     spec: Annotated[
         Path | None,
         typer.Option(
@@ -1444,6 +1507,13 @@ def serve(
             help="Optional baseline p95 latency in ms",
         ),
     ] = None,
+    allow_mutation: Annotated[
+        bool,
+        typer.Option(
+            "--allow-mutation/--no-allow-mutation",
+            help="Allow the dashboard to request ordinary mutations (requires request confirmation)",
+        ),
+    ] = False,
     check_only: Annotated[
         bool,
         typer.Option(
@@ -1454,6 +1524,8 @@ def serve(
 ) -> None:
     """Launch the ApiScope Web Dashboard with FastAPI and Chart.js."""
     try:
+        host, port, db = resolve_serve_settings(host, port, db)
+
         if port < 1 or port > 65535:
             raise ConfigurationError("Port must be between 1 and 65535")
 
@@ -1493,9 +1565,15 @@ def serve(
             app_log_path=safe_app_log,
             health_probe_path=safe_health_file,
             baseline_p95_ms=baseline_p95,
+            allow_mutation=allow_mutation,
         )
 
-        web_app = create_web_app(config)
+        web_app = create_web_app(
+            config,
+            app_config=load_config(
+                overrides={"host": host, "port": port, "db_path": str(db)}
+            ),
+        )
         typer.echo(f"ApiScope Dashboard ready at http://{host}:{port} (DB: {db})")
 
         if check_only:
@@ -1503,7 +1581,13 @@ def serve(
 
         import uvicorn
 
-        uvicorn.run(web_app, host=host, port=port, log_level="info")
+        uvicorn.run(
+            web_app,
+            host=host,
+            port=port,
+            log_level="info",
+            timeout_graceful_shutdown=2,
+        )
         raise typer.Exit(code=EXIT_OK)
 
     except typer.Exit:
@@ -2064,8 +2148,18 @@ def compile_plan_cmd(
     """
     try:
         compiler = TestPlanCompiler()
+        effective_plan = (
+            TestPlanningService().load_plan(plan)
+            if include_proposed
+            else _cli_plan_with_approvals(plan)
+        )
+        if include_proposed:
+            typer.echo(
+                "Warning: --include-proposed is a legacy diagnostic override, not a persisted human approval.",
+                err=True,
+            )
         suite, compilation_report = compiler.compile_plan(
-            plan=plan,
+            plan=effective_plan,
             spec_path=spec,
             contract_path=contract,
             intelligence_path=intelligence,
@@ -2202,8 +2296,18 @@ def prepare_tests_cmd(
     """
     try:
         service = FixtureService()
+        effective_plan = (
+            TestPlanningService().load_plan(plan)
+            if include_proposed
+            else _cli_plan_with_approvals(plan)
+        )
+        if include_proposed:
+            typer.echo(
+                "Warning: --include-proposed is a legacy diagnostic override, not a persisted human approval.",
+                err=True,
+            )
         suite, prep_report = service.prepare_tests(
-            plan=plan,
+            plan=effective_plan,
             spec_path=spec,
             contract_path=contract,
             intelligence_path=intelligence,
@@ -3945,6 +4049,8 @@ def guided(
             preview_only=preview_only,
             existing_run_file=safe_rf,
             fixture_file=safe_ff,
+            approval_db_path=_resolve_cli_approval_db_path(),
+            approval_workspace_root=Path.cwd(),
             enable_ai=ai,
             ai_provider=ai_provider,
             ai_api_key=ai_key,

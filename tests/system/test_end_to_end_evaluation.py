@@ -11,7 +11,6 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from sample_app.app import create_sample_app, reset_state
 from typer.testing import CliRunner
 
@@ -34,6 +33,7 @@ from apiscope.definitions.models import (
     TestRequestDefinition,
 )
 from apiscope.web import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 runner = CliRunner()
 

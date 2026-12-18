@@ -15,9 +15,18 @@ import yaml
 from click.utils import strip_ansi
 from typer.testing import CliRunner
 
-from apiscope.cli.main import EXIT_OK, EXIT_TOOL_ERROR, app
+from apiscope.cli.main import (
+    EXIT_OK,
+    EXIT_TOOL_ERROR,
+    _cli_plan_with_approvals,
+    _resolve_cli_approval_db_path,
+    app,
+)
+from apiscope.data.connection import DatabaseManager
+from apiscope.data.repositories import PlanningApprovalRepository
 from apiscope.definitions.collection import load_collection
 from apiscope.definitions.models import DefinitionStatus
+from apiscope.planning.approval_service import PlanningApprovalService
 from apiscope.planning.models import (
     RiskClassification,
     ScenarioCategory,
@@ -27,8 +36,134 @@ from apiscope.planning.models import (
     TestPlan,
     TestScenario,
 )
+from apiscope.planning.service import TestPlanningService
 
 runner = CliRunner()
+
+
+def test_cli_plan_approval_overlay_uses_configured_db_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    plan = TestPlan(
+        "cli-plan",
+        "CLI approval",
+        "1",
+        scenarios=[
+            TestScenario(
+                "ai-cli",
+                "AI proposal",
+                "proposal",
+                ScenarioCategory.CONTRACT_POSITIVE,
+                origin=ScenarioOrigin.AI_PROPOSED,
+                approval_status=DefinitionStatus.APPROVED,
+            )
+        ],
+    )
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+    monkeypatch.delenv("APISCOPE_DB_PATH", raising=False)
+    blocked = _cli_plan_with_approvals(plan_path)
+    assert blocked.scenarios[0].approval_status == DefinitionStatus.PROPOSED
+    db_path = tmp_path / "cli-approvals.db"
+    monkeypatch.setenv("APISCOPE_DB_PATH", str(db_path))
+    with DatabaseManager(db_path) as manager:
+        service = PlanningApprovalService(
+            PlanningApprovalRepository(manager), plan_path.parent
+        )
+        expected = service.fingerprint(plan)[0]
+        service.approve_scenarios(plan, "plan.json", ["ai-cli"], expected, "session")
+    approved = _cli_plan_with_approvals(plan_path)
+    assert approved.scenarios[0].approval_status == DefinitionStatus.APPROVED
+    assert plan.scenarios[0].approval_status == DefinitionStatus.APPROVED
+
+
+def test_cli_approval_db_resolution_prefers_explicit_then_existing_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    default_db = tmp_path / ".apiscope" / "history.db"
+    explicit_db = tmp_path / "custom" / "approvals.db"
+    default_db.parent.mkdir(parents=True)
+    explicit_db.parent.mkdir(parents=True)
+    for db_path in (default_db, explicit_db):
+        with DatabaseManager(db_path) as manager:
+            PlanningApprovalRepository(manager)
+
+    monkeypatch.setenv("APISCOPE_DB_PATH", str(explicit_db))
+    assert _resolve_cli_approval_db_path() == explicit_db.resolve()
+
+    monkeypatch.delenv("APISCOPE_DB_PATH")
+    assert _resolve_cli_approval_db_path() == default_db.resolve()
+
+    missing_explicit = tmp_path / "custom" / "not-created.db"
+    monkeypatch.setenv("APISCOPE_DB_PATH", str(missing_explicit))
+    assert _resolve_cli_approval_db_path() is None
+    assert not missing_explicit.exists()
+
+
+def test_cli_approval_db_resolution_does_not_create_missing_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("APISCOPE_DB_PATH", raising=False)
+
+    assert _resolve_cli_approval_db_path() is None
+    assert not (tmp_path / ".apiscope" / "history.db").exists()
+    assert not (tmp_path / ".apiscope").exists()
+
+
+def test_cli_overlay_uses_workspace_contract_root_and_blocks_outside_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.delenv("APISCOPE_DB_PATH", raising=False)
+
+    contract = workspace / "specs" / "openapi.yaml"
+    contract.parent.mkdir()
+    contract.write_text("openapi: 3.0.0\n", encoding="utf-8")
+    plan = TestPlan(
+        "workspace-plan",
+        "Workspace contract plan",
+        "1",
+        contract_ref="specs/openapi.yaml",
+        scenarios=[
+            TestScenario(
+                "ai-workspace",
+                "AI proposal",
+                "proposal",
+                ScenarioCategory.CONTRACT_POSITIVE,
+                origin=ScenarioOrigin.AI_PROPOSED,
+                approval_status=DefinitionStatus.PROPOSED,
+            )
+        ],
+    )
+    plan_path = workspace / "output" / "plan.json"
+    TestPlanningService().save_plan(plan, plan_path)
+    default_db = workspace / ".apiscope" / "history.db"
+    with DatabaseManager(default_db) as manager:
+        approval_service = PlanningApprovalService(
+            PlanningApprovalRepository(manager), workspace
+        )
+        fingerprint = approval_service.fingerprint(plan)[0]
+        approval_service.approve_scenarios(
+            plan, "plan.json", ["ai-workspace"], fingerprint, "session"
+        )
+
+    approved = _cli_plan_with_approvals(plan_path)
+    assert approved.scenarios[0].approval_status == DefinitionStatus.APPROVED
+
+    outside_contract = tmp_path / "outside.yaml"
+    outside_contract.write_text("openapi: 3.0.0\n", encoding="utf-8")
+    outside_plan = TestPlan.from_dict(plan.to_dict())
+    outside_plan.plan_id = "outside-contract-plan"
+    outside_plan.contract_ref = str(outside_contract)
+    outside_plan_path = workspace / "output" / "outside-plan.json"
+    TestPlanningService().save_plan(outside_plan, outside_plan_path)
+    blocked = _cli_plan_with_approvals(outside_plan_path)
+    assert blocked.scenarios[0].approval_status == DefinitionStatus.PROPOSED
 
 
 @pytest.fixture

@@ -20,6 +20,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +28,8 @@ import httpx
 
 from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
 from apiscope.core.results import CaseStatus
+from apiscope.data.connection import DatabaseManager
+from apiscope.data.repositories import PlanningApprovalRepository
 from apiscope.definitions.models import DefinitionStatus
 from apiscope.execution.models import (
     WorkflowExecutionResult,
@@ -39,6 +42,7 @@ from apiscope.orchestration.models import (
     WorkflowStage,
 )
 from apiscope.orchestration.service import GuidedWorkflowService
+from apiscope.planning.approval_service import PlanningApprovalService
 from apiscope.planning.models import (
     ScenarioCategory,
     ScenarioOrigin,
@@ -212,13 +216,25 @@ def test_scenario_c_missing_fixture_deferred_execution(tmp_path: Path) -> None:
     )
 
     svc = GuidedWorkflowService()
-    result = svc.run_guided_workflow(opts)
+    progress = []
+    result = svc.run_guided_workflow(
+        opts,
+        on_progress=lambda current, total, message: progress.append(
+            (current, total, message)
+        ),
+    )
 
     assert result.preview is not None
     assert (
         result.manifest.stage_records[WorkflowStage.CONTROLLED_EXECUTION.value].status
         == StageStatus.SKIPPED
     )
+    skipped_update = next(
+        item for item in progress if "CONTROLLED_EXECUTION" in item[2]
+    )
+    assert skipped_update[0] == 7
+    assert skipped_update[1] == 11
+    assert "skipped" in skipped_update[2].lower()
 
 
 def test_scenario_d_unapproved_ai_scenario_excluded(tmp_path: Path) -> None:
@@ -288,11 +304,261 @@ def test_scenario_d_unapproved_ai_scenario_excluded(tmp_path: Path) -> None:
         result.manifest.stage_records[WorkflowStage.TEST_PLANNING.value].status
         == StageStatus.NEEDS_REVIEW
     )
+    planning_warnings = result.manifest.stage_records[
+        WorkflowStage.TEST_PLANNING.value
+    ].warnings
+    assert any("require human review" in warning for warning in planning_warnings)
     # Compiled tests should exclude the unapproved proposal
     assert result.compilation_report is not None
     assert (
         result.compilation_report.needs_review_count >= 1
         or result.compilation_report.blocked_count >= 1
+    )
+
+
+def test_persisted_approval_is_used_by_guided_compilation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path
+    spec_file = _create_minimal_spec(workspace / "specs", with_mutations=False)
+    out_dir = workspace / "output"
+    plan = TestPlan(
+        plan_id="guided-approval-plan",
+        title="Guided approval",
+        version="1",
+        contract_ref="specs/openapi.yaml",
+        scenarios=[
+            TestScenario(
+                scenario_id="ai-guided",
+                title="Approved AI read",
+                description="approved proposal",
+                category=ScenarioCategory.CONTRACT_POSITIVE,
+                target_endpoints=["GET /api/items"],
+                steps=[ScenarioStep(1, "GET", "/api/items", "Fetch items")],
+                origin=ScenarioOrigin.AI_PROPOSED,
+                approval_status=DefinitionStatus.PROPOSED,
+            )
+        ],
+    )
+    plan_file = out_dir / "test_plan.json"
+    plan_file.parent.mkdir(parents=True)
+    plan_file.write_text(json.dumps(plan.to_dict(), indent=2), encoding="utf-8")
+    original_plan_bytes = plan_file.read_bytes()
+    db_path = tmp_path / "approval.db"
+    with DatabaseManager(db_path) as manager:
+        approval_service = PlanningApprovalService(
+            PlanningApprovalRepository(manager), workspace
+        )
+        expected = approval_service.fingerprint(plan)[0]
+        approval_service.approve_scenarios(
+            plan, "guided-plan.json", ["ai-guided"], expected, "session-hash"
+        )
+
+    result = GuidedWorkflowService().run_guided_workflow(
+        GuidedWorkflowOptions(
+            spec_path=spec_file,
+            output_dir=out_dir,
+            existing_plan_file=plan_file,
+            approval_db_path=db_path,
+            approval_workspace_root=workspace,
+            preview_only=True,
+        )
+    )
+    assert (
+        result.manifest.stage_records[WorkflowStage.TEST_PLANNING.value].details[
+            "needs_review_count"
+        ]
+        == 0
+    )
+    planning = result.manifest.stage_records[WorkflowStage.TEST_PLANNING.value]
+    assert not any("require human review" in warning for warning in planning.warnings)
+    assert not any("storage is unavailable" in warning for warning in planning.warnings)
+    assert (
+        result.manifest.stage_records[WorkflowStage.CONTROLLED_EXECUTION.value].status
+        == StageStatus.SKIPPED
+    )
+    assert result.compilation_report is not None
+    assert result.compilation_report.compiled_count == 1
+    assert result.fixture_report is not None
+    assert result.fixture_report.fixture_ready_count == 1
+    assert result.fixture_report.unresolved_fixture_count == 0
+    assert plan_file.read_bytes() == original_plan_bytes
+    assert (
+        TestPlan.from_dict(json.loads(plan_file.read_text()))
+        .scenarios[0]
+        .approval_status
+        == DefinitionStatus.PROPOSED
+    )
+
+    monkeypatch.chdir(workspace)
+    fallback = GuidedWorkflowService().run_guided_workflow(
+        GuidedWorkflowOptions(
+            spec_path=spec_file,
+            output_dir=workspace / "fallback-output",
+            existing_plan_file=plan_file,
+            approval_db_path=db_path,
+            preview_only=True,
+        )
+    )
+    assert (
+        fallback.manifest.stage_records[WorkflowStage.TEST_PLANNING.value].details[
+            "approval_states"
+        ]["ai-guided"]
+        == "APPROVED"
+    )
+    assert fallback.compilation_report is not None
+    assert fallback.compilation_report.compiled_count == 1
+
+    outside_contract = tmp_path.parent / f"{tmp_path.name}-external.yaml"
+    outside_contract.write_text("openapi: 3.0.0\n", encoding="utf-8")
+    outside_plan = TestPlan.from_dict(plan.to_dict())
+    outside_plan.plan_id = "guided-outside-contract-plan"
+    outside_plan.contract_ref = str(outside_contract)
+    outside_output = workspace / "outside-output"
+    outside_plan_file = outside_output / "test_plan.json"
+    outside_plan_file.parent.mkdir(parents=True)
+    outside_plan_file.write_text(
+        json.dumps(outside_plan.to_dict(), indent=2), encoding="utf-8"
+    )
+    blocked = GuidedWorkflowService().run_guided_workflow(
+        GuidedWorkflowOptions(
+            spec_path=spec_file,
+            output_dir=outside_output,
+            existing_plan_file=outside_plan_file,
+            approval_db_path=db_path,
+            approval_workspace_root=workspace,
+            preview_only=True,
+        )
+    )
+    blocked_planning = blocked.manifest.stage_records[WorkflowStage.TEST_PLANNING.value]
+    assert (
+        blocked_planning.details["approval_states"]["ai-guided"]
+        == "STORAGE_UNAVAILABLE"
+    )
+    assert blocked.compilation_report is not None
+    assert blocked.compilation_report.compiled_count == 0
+    assert (
+        blocked.manifest.stage_records[WorkflowStage.CONTROLLED_EXECUTION.value].status
+        == StageStatus.SKIPPED
+    )
+
+
+def test_guided_review_warning_counts_only_unapproved_ai_proposals(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path
+    spec_file = _create_minimal_spec(workspace / "specs", with_mutations=False)
+    plan = TestPlan(
+        plan_id="guided-partial-approval-plan",
+        title="Guided partial approvals",
+        version="1",
+        contract_ref="specs/openapi.yaml",
+        scenarios=[
+            TestScenario(
+                scenario_id=scenario_id,
+                title=f"Proposal {scenario_id}",
+                description="AI hypothesis",
+                category=ScenarioCategory.CONTRACT_POSITIVE,
+                target_endpoints=["GET /api/items"],
+                steps=[ScenarioStep(1, "GET", "/api/items", "Fetch items")],
+                origin=ScenarioOrigin.AI_PROPOSED,
+                approval_status=DefinitionStatus.PROPOSED,
+            )
+            for scenario_id in ("approved-ai", "pending-ai")
+        ],
+    )
+    out_dir = workspace / "output"
+    plan_file = out_dir / "test_plan.json"
+    plan_file.parent.mkdir(parents=True)
+    plan_file.write_text(json.dumps(plan.to_dict(), indent=2), encoding="utf-8")
+    db_path = workspace / "approvals.db"
+    with DatabaseManager(db_path) as manager:
+        approvals = PlanningApprovalService(
+            PlanningApprovalRepository(manager), workspace
+        )
+        approvals.approve_scenarios(
+            plan,
+            "test_plan.json",
+            ["approved-ai"],
+            approvals.fingerprint(plan)[0],
+            "session-hash",
+        )
+
+    result = GuidedWorkflowService().run_guided_workflow(
+        GuidedWorkflowOptions(
+            spec_path=spec_file,
+            output_dir=out_dir,
+            existing_plan_file=plan_file,
+            approval_db_path=db_path,
+            approval_workspace_root=workspace,
+            preview_only=True,
+        )
+    )
+
+    planning = result.manifest.stage_records[WorkflowStage.TEST_PLANNING.value]
+    review_warnings = [w for w in planning.warnings if "require human review" in w]
+    assert review_warnings == [
+        "1 AI proposed scenario(s) require human review before authorized execution"
+    ]
+    assert planning.details["needs_review_count"] == 1
+    assert result.compilation_report is not None
+    assert result.compilation_report.compiled_count == 1
+    assert result.fixture_report is not None
+    assert result.fixture_report.fixture_ready_count == 1
+    assert result.fixture_report.unresolved_fixture_count == 1
+    assert (
+        result.manifest.stage_records[WorkflowStage.CONTROLLED_EXECUTION.value].status
+        == StageStatus.SKIPPED
+    )
+
+
+def test_guided_storage_failure_cannot_trust_serialized_ai_approval(
+    tmp_path: Path, monkeypatch
+) -> None:
+    spec_file = _create_minimal_spec(tmp_path / "spec-approval-failure")
+    plan = TestPlan(
+        plan_id="guided-storage-failure-plan",
+        title="Guided storage failure",
+        version="1",
+        scenarios=[
+            TestScenario(
+                scenario_id="ai-spoofed",
+                title="Spoofed approval",
+                description="must remain blocked",
+                category=ScenarioCategory.CONTRACT_POSITIVE,
+                target_endpoints=["GET /api/items"],
+                steps=[ScenarioStep(1, "GET", "/api/items", "Fetch items")],
+                origin=ScenarioOrigin.AI_PROPOSED,
+                approval_status=DefinitionStatus.APPROVED,
+            )
+        ],
+    )
+    plan_file = tmp_path / "spoofed-plan.json"
+    plan_file.write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+
+    def failed_snapshot(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database unavailable")
+
+    monkeypatch.setattr(PlanningApprovalService, "evaluate_plan", failed_snapshot)
+    result = GuidedWorkflowService().run_guided_workflow(
+        GuidedWorkflowOptions(
+            spec_path=spec_file,
+            output_dir=tmp_path / "out-storage-failure",
+            existing_plan_file=plan_file,
+            approval_db_path=tmp_path / "approval.db",
+            preview_only=True,
+        )
+    )
+    planning = result.manifest.stage_records[WorkflowStage.TEST_PLANNING.value]
+    assert planning.details["approval_states"]["ai-spoofed"] == "STORAGE_UNAVAILABLE"
+    assert planning.details["needs_review_count"] == 1
+    assert any("storage is unavailable" in warning for warning in planning.warnings)
+    assert any("require human review" in warning for warning in planning.warnings)
+    assert result.compilation_report is not None
+    assert result.compilation_report.compiled_count == 0
+    assert (
+        result.manifest.stage_records[WorkflowStage.CONTROLLED_EXECUTION.value].status
+        == StageStatus.SKIPPED
     )
 
 

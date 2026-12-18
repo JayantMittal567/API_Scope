@@ -252,6 +252,9 @@ class GuidedWorkflowOptions:
     existing_intelligence_file: str | Path | None = None
     existing_contract_file: str | Path | None = None
     existing_plan_file: str | Path | None = None
+    approval_db_path: str | Path | None = None
+    # Trusted contract-reference boundary; direct callers default to the invocation cwd.
+    approval_workspace_root: str | Path | None = None
     enable_ai: bool = False
     ai_provider: str = "gemini"
     ai_api_key: str | None = None

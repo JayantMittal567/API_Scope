@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import re
 import shutil
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as RawTestClient
 
 import apiscope.data.repositories as repositories
 import apiscope.web.app as web_app
@@ -21,6 +22,7 @@ from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import RunRepository, check_database_readiness
 from apiscope.web import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 SQL_PATTERN = re.compile(
     r"\b(SELECT\s+\w|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|"
@@ -144,7 +146,7 @@ def test_healthz_returns_503_for_corrupt_or_missing_database(tmp_path: Path) -> 
     assert corrupt_response.json() == {"status": "unavailable", "database": "error"}
 
     missing = tmp_path / "missing.db"
-    missing_response = _client(missing).get("/healthz")
+    missing_response = RawTestClient(_make_app(missing)).get("/healthz")
     assert missing_response.status_code == 503
     assert missing_response.json() == {"status": "unavailable", "database": "error"}
     assert not missing.exists()
@@ -161,7 +163,7 @@ def test_api_health_still_returns_404_on_empty_database(tmp_path: Path) -> None:
 def test_healthz_response_structure_is_valid_json(tmp_path: Path) -> None:
     """Both outcomes expose the same two-key JSON structure."""
     ready_client = _client(_initialized_db(tmp_path / "ready.db"))
-    unavailable_client = _client(tmp_path / "absent.db")
+    unavailable_client = RawTestClient(_make_app(tmp_path / "absent.db"))
 
     for response, expected_status, expected_db in (
         (ready_client.get("/healthz"), "ok", "ready"),
@@ -307,3 +309,15 @@ def test_check_database_readiness_does_not_create_or_modify_database(
     before = populated.read_bytes()
     assert check_database_readiness(populated) is True
     assert populated.read_bytes() == before
+
+
+def test_readiness_requires_web_sessions_table(tmp_path: Path) -> None:
+    db_path = _initialized_db(tmp_path / "session-table.db")
+    assert check_database_readiness(db_path) is True
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP TABLE web_sessions")
+        conn.commit()
+    finally:
+        conn.close()
+    assert check_database_readiness(db_path) is False

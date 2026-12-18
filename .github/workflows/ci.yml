@@ -53,17 +53,23 @@ jobs:
           docker compose config -q
       - name: Compose startup, persistence, custom port, and shutdown
         shell: bash
+        env:
+          APISCOPE_AUTH_PASSWORD: "ci-only-password-not-for-deployment"
         run: |
           set -Eeuo pipefail
           export APISCOPE_HOST_PORT=18000
           project="apiscope-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           custom="apiscope-custom-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           sentinel="phase1a-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cookiejar=""
+          login_html=""
           dump_logs() {
             docker ps -a --filter "name=${custom}" --format '{{.Names}}' | while read -r c; do docker logs "$c" || true; docker inspect --format='{{.State.Health.Status}}' "$c" || true; done
             docker compose -p "$project" logs || true
           }
           cleanup() {
+            [[ -z "$cookiejar" ]] || rm -f "$cookiejar"
+            [[ -z "$login_html" ]] || rm -f "$login_html"
             docker rm -f "$custom" >/dev/null 2>&1 || true
             docker compose -p "$project" down -v --remove-orphans || true
           }
@@ -84,14 +90,43 @@ jobs:
           name="${project}-dashboard-1"
           wait_healthy "$name"
           docker exec "$name" python -c "import json,urllib.request; u=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=u.open('http://127.0.0.1:8000/healthz'); assert r.status==200 and json.load(r)=={'status':'ok','database':'ready'}"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/health)" = 404
+          api_status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/health)
+          test "$api_status" = 401
+          cookiejar=$(mktemp)
+          login_html=$(mktemp)
+          login_page_status=$(curl -sS -c "$cookiejar" -o "$login_html" -w '%{http_code}' http://127.0.0.1:18000/login)
+          test "$login_page_status" = 200
+          csrf_token=$(python - "$login_html" <<'PY'
+          import sys
+          from html.parser import HTMLParser
+
+          class LoginTokenParser(HTMLParser):
+              token = None
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "input" and attrs.get("name") == "csrf_token":
+                      self.token = attrs.get("value")
+
+          parser = LoginTokenParser()
+          with open(sys.argv[1], encoding="utf-8") as page:
+              parser.feed(page.read())
+          if not parser.token:
+              raise SystemExit("login page did not contain a CSRF token")
+          print(parser.token)
+          PY
+          )
+          login_status=$(curl -sS -b "$cookiejar" -c "$cookiejar" -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18000' -H "X-CSRF-Token: $csrf_token" --data-urlencode "csrf_token=$csrf_token" --data-urlencode "password=$APISCOPE_AUTH_PASSWORD" http://127.0.0.1:18000/login)
+          test "$login_status" = 303
+          api_status=$(curl -sS -b "$cookiejar" -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/health)
+          test "$api_status" = 404
           docker exec "$name" python -c "import os,sqlite3; assert os.getuid()==10001 and os.path.isfile('/app/.apiscope/history.db'); c=sqlite3.connect('/app/.apiscope/history.db'); c.execute('INSERT INTO runs (run_id, started_at, finished_at, duration_ms, total_tests, passed_tests, failed_tests, error_tests, skipped_tests) VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, 0, 0, 0, 0, 0)', ('$sentinel',)); c.commit(); c.close()"
           docker compose -p "$project" stop -t 10
           docker compose -p "$project" rm -f
           docker compose -p "$project" up -d --no-build
           wait_healthy "$name"
           docker exec "$name" python -c "import json,sqlite3,urllib.request; c=sqlite3.connect('/app/.apiscope/history.db'); assert c.execute('SELECT run_id FROM runs WHERE run_id=?', ('$sentinel',)).fetchone(); c.close(); r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8000/healthz'); assert json.load(r)=={'status':'ok','database':'ready'}"
-          docker run -d --name "$custom" -e PORT=9090 -p 127.0.0.1:19090:9090 apiscope:local >/dev/null
+          docker run -d --name "$custom" -e PORT=9090 -e APISCOPE_AUTH_PASSWORD="$APISCOPE_AUTH_PASSWORD" -p 127.0.0.1:19090:9090 apiscope:local >/dev/null
           wait_healthy "$custom"
           docker exec "$custom" python -c "import json,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:9090/healthz'); assert r.status==200 and json.load(r)=={'status':'ok','database':'ready'}"
           python -c "import json,urllib.request; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:19090/healthz'); assert r.status==200 and json.load(r)=={'status':'ok','database':'ready'}"

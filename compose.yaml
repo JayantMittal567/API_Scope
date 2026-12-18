@@ -9,6 +9,7 @@ services:
     environment:
       PORT: "${PORT:-8000}"
       PYTHONUNBUFFERED: "1"
+      APISCOPE_AUTH_PASSWORD: "${APISCOPE_AUTH_PASSWORD:-}"
     volumes:
       - apiscope_data:/app/.apiscope
     restart: unless-stopped

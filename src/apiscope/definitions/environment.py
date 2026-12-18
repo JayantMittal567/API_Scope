@@ -20,6 +20,7 @@ class Environment:
     name: str
     variables: dict[str, Any] = field(default_factory=dict)
     secrets: set[str] = field(default_factory=set)
+    is_production: bool = False
 
     def __post_init__(self) -> None:
         """Validate and normalize environment fields."""
@@ -29,6 +30,8 @@ class Environment:
 
         if not isinstance(self.variables, dict):
             raise DefinitionError("Environment 'variables' must be a dictionary.")
+        if type(self.is_production) is not bool:
+            raise DefinitionError("Environment 'is_production' must be a boolean.")
 
         if isinstance(self.secrets, (list, tuple)):
             self.secrets = {str(s).strip() for s in self.secrets if str(s).strip()}
@@ -128,7 +131,16 @@ def load_environment(file_path: str | Path) -> Environment:
     if not isinstance(secrets, (list, set, tuple)):
         raise DefinitionError(f"'secrets' must be a list in '{file_path}'.")
 
-    return Environment(name=name, variables=variables, secrets=set(secrets))
+    is_production = data.get("is_production", False)
+    if type(is_production) is not bool:
+        raise DefinitionError(f"'is_production' must be a boolean in '{path}'.")
+
+    return Environment(
+        name=name,
+        variables=variables,
+        secrets=set(secrets),
+        is_production=is_production,
+    )
 
 
 class EnvironmentManager:

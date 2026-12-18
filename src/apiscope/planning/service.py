@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 
@@ -183,10 +184,7 @@ class TestPlanningService:
         # Step 5: Compute summary metrics
         summary = self._compute_plan_summary(scenarios, contract)
 
-        plan_id = (
-            f"plan_{contract.title.lower().replace(' ', '_')}_"
-            f"{abs(hash(contract.title + contract.version)) % 100000}"
-        )
+        plan_id = f"plan_{uuid4().hex}"
 
         return TestPlan(
             plan_id=plan_id,

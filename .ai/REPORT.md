@@ -1,3 +1,190 @@
+# 2026-12-18 — Phase 2D-3 Consolidated Corrections
+- Fixed live SSE progress updates and guarded dashboard status/progress against stale, malformed, or terminal-regressing events.
+- Applied the guided worker's server/request production floor before persistence; blank environments and mutation requests without confirmation are rejected.
+- Added cursor-aware EventSource reconnects, bounded paginated history recovery, a Node behavior harness, and HTTP/API/SSE regressions; focused batch: 67 passed.
+- Final gate: 1,055 passed, 1 skipped in 109.89s; Ruff, formatting (227 files), compileall, and CRLF-aware diff check passed. Corrected cumulative ZIP: `E:\APIScope\ApiScope-Phase-2D-3-Corrected-Review-20261218-171746.zip`.
+
+# 2026-12-18 — Phase 2D-3 Background Jobs API and Dashboard
+- Added authenticated suite/guided job submission, operator-wide status/history/cancel APIs, strict cursors and bounded SSE replay with terminal-event draining.
+- Added shared Runs/Guided background controls, active/recent panels, safe DOM event rendering, reconnect/polling recovery, and a finite Uvicorn shutdown timeout.
+- Final gate: 1,043 passed, 1 skipped (Windows symlink creation unavailable); Ruff, formatting, compileall, and CRLF-aware diff check passed.
+- Cumulative review ZIP: `E:\APIScope\ApiScope-Phase-2D-3-Review-20261218-163607.zip`; created outside the repository. No stage, commit, push, reset, clean, or stash.
+
+# 2026-12-18 — Targeted Phase 2D-2 Worker Read Hardening
+- Added bounded retries for transient post-claim and cancellation-conflict `get_job()` reads; permanent errors are not retried, and retry waits stop promptly on shutdown.
+- Exhausted post-claim reads are logged, leave the claimed row RUNNING for startup recovery, clean active-job registration, and stop the worker from claiming another job; verified retry success executes once and cancellation remains cooperative.
+- Targeted worker tests: `tests/unit/test_job_manager.py` — 33 passed, 1 skipped (Windows symlink creation unavailable). Ruff, format, and `py_compile` passed on the two changed Python files.
+- Commands: `pytest tests/unit/test_job_manager.py -q`; file-scoped `ruff check`, `ruff format --check`, and `py_compile` for `manager.py` and `test_job_manager.py`. No full suite or repository-wide checks run.
+- Initial dirty worktree preserved; branch/HEAD remain `feat/v1-phase-2b-auth-csrf-mutation` / `c22fdb2304e869adb6ea6def96d39c5135b3b818`; cumulative review ZIP: `E:\APIScope\ApiScope-Phase-2D-2-Worker-Hardening-Review-20261218-100644.zip`.
+
+# 2026-12-18 — Phase 2D-2 Consolidated Corrections and Final Verification
+- Corrected lifecycle locking/cleanup, progress cancellation conflicts, cancellation ownership and retry interruption, empty-selection cancellation races, guided-stage skipped progress, production-floor authorization, cross-platform path kinds, UTF-8 byte limits, and permanent persistence-error classification.
+- Added regressions for blocked SQLite shutdown, terminal operation lock release, cancellation races/retry interruption, suite/guided permanent progress-write failures, path and environment validation, 5/50/150-case persistence behavior, guided stage progress, lifespan exception cleanup, and Unicode persistence errors.
+- Final verification via `.venv`: full suite 1,026 passed, 1 skipped (Windows symlink creation unavailable); Ruff and formatting passed; compileall passed; architecture/SQL scan found no new upward imports or SQLite calls outside the data layer; CRLF-aware diff check passed.
+- Files: all cumulative uncommitted Phase 2D-1 and 2D-2 paths listed in `.ai/HANDOFF.md`. Branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `c22fdb2304e869adb6ea6def96d39c5135b3b818`; no staging, commit, push, reset, clean, or stash.
+- Review ZIP: created outside the repository at `E:\APIScope`; full inventory and known limitations are recorded in `.ai/HANDOFF.md`.
+
+# 2026-12-17 — Phase 2C-2 Final Guided Workspace Correction
+- Added trusted `approval_workspace_root` to guided options: web uses configured base_dir, CLI uses invocation cwd, and direct callers use explicit root or safe cwd fallback; contract containment remains enforced.
+- Guided review warning now reports the count of AI proposals still unapproved. Tests cover Stage 3 approval, Stage 4 compilation, Stage 5 fixtures, unchanged source plan, preview-only execution, and external contract rejection.
+- Verification via `.venv`: focused guided/CLI/web approval tests 53 passed; Ruff passed; format check passed (218 files); full suite 976 passed in 133.14s; CRLF-aware diff check passed.
+- Regenerated `%TEMP%\apiscope-phase2c2-review.zip` against `94df813` with complete diff, all changed/new files, Git state and actual verification outputs; Phase 2C-2 remains pending GPT/AGY review.
+# 2026-12-17 — Phase 2C-2 Final CLI Integration Corrections
+- CLI plan fingerprints now use the trusted invocation workspace root; approved plans in output directories can reference in-workspace contracts while outside contracts remain blocked.
+- Centralized CLI DB resolution: APISCOPE_DB_PATH wins; otherwise reuse only an existing ready `.apiscope/history.db`; compile, prepare and guided share the result without creating a missing database. README documents custom `serve --db` sharing.
+- Verification via `.venv`: focused CLI/web approval/guided tests 42 passed; Ruff passed; format check passed (218 files); full suite 975 passed in 128.20s; CRLF-aware diff check passed.
+- Regenerated `%TEMP%\apiscope-phase2c2-review.zip` against `94df813`, including complete diff, all changed/new files, Git state and actual verification outputs; Phase 2C-2 remains pending GPT/AGY review.
+# 2026-12-17 — Phase 2C-2 GPT Review Corrections
+- Removed the individual approval form's redundant TTL field so HTML uses the strict default; invalid form values and JSON boolean/string/float TTL values remain rejected.
+- Guided human-review warning now depends on effective AI approval state; storage-unavailable warning remains separate and proposals stay blocked. Documented the page's two-read status/expiry race without changing Phase 2C-1.
+- Verification via `.venv`: focused web/guided tests 24 passed; Ruff passed; format check passed (218 files); full suite 971 passed in 89.24s.
+- Regenerated `%TEMP%\apiscope-phase2c2-review.zip` with full baseline `94df813` diff, changed/new files, Git state and actual verification output; Phase 2C-2 remains pending GPT/AGY review.
+# 2026-12-17 — Phase 2C-2 Persistent Planning Approval Integration
+- Reused committed Phase 2C-1 persistence/fingerprinting; integrated shared plan resolution, strict approve/revoke APIs, dashboard effective states and CSRF-protected forms.
+- Added approval overlays to CLI compile/prepare and guided stages 3–5; proposals fail closed without configured/available storage, and guided remains preview-only.
+- Verification via `.venv`: focused web/guided/CLI tests 30 passed; Ruff check passed; format check passed (218 files); full suite 970 passed in 101.14s; CRLF-aware diff check passed.
+- Review ZIP `%TEMP%\apiscope-phase2c2-review.zip` contains the full `94df813` diff, all changed/new files, Git state, verification, summary and limitations; pending GPT review and AGY audit.
+# 2026-12-17 — Phase 2C-1 Invalid Decision Hardening
+- `PlanningApprovalRepository._from_row()` now accepts only APPROVED/REVOKED and raises `MalformedApprovalRecordError` for any corrupted persisted decision.
+- The existing single-snapshot evaluation maps malformed decisions to STORAGE_UNAVAILABLE for all AI proposals and preserves deterministic intrinsic statuses.
+- Added a direct SQLite corruption regression with check constraints disabled, verifying no AI promotion and intact deterministic status.
+- Verification via `.venv`: focused approval/planning/repository tests 54 passed; Ruff check and format check passed (217 files); full suite 960 passed in 130.27s.
+- Files: repositories.py, test_planning_approval.py, HANDOFF.md, REPORT.md. Stage 2C-2 untouched; pending final GPT review and AGY confirmation.
+
+# 2026-12-17 — Phase 2C-1 Final Audit Hardening
+- Repository row decoding now rejects missing, empty, malformed, or timezone-naive required timestamps and enforces approval/revocation expiry invariants.
+- Approval evaluation maps malformed persisted records to STORAGE_UNAVAILABLE for every AI proposal from the failed snapshot while preserving deterministic intrinsic states; never-approved revocation maps to ApprovalError.
+- Added direct-SQL corruption regressions for decided_at/expires_at, complete history rejection, fail-closed overlays, and revocation error consistency.
+- Verification via `.venv`: focused approval/planning/repository tests 53 passed; Ruff check and format check passed (217 files); full suite 959 passed in 125.69s.
+- Files: repositories.py, approval_service.py, test_planning_approval.py, HANDOFF.md, REPORT.md. No Stage 2C-2 work; pending final GPT review and AGY confirmation.
+
+# 2026-12-17 — Phase 2C-1 GPT Review: Fingerprint and Snapshot Fixes
+- Excluded approval-derived `approval_summary` and `by_approval` aggregates from effective plan hashing while preserving meaningful summary fields.
+- Changed approval evaluation to one `list_current_for_plan()` snapshot; SQLite/OS read failures now mark every AI proposal unavailable while deterministic intrinsic status remains intact.
+- Added regressions for realistic generated summaries, meaningful edits, one-read behavior, total fail-closed snapshots, and approved/stale/expired/revoked states.
+- Verification via `.venv`: focused tests 46 passed; Ruff check passed; Ruff format check passed (217 files); full suite 952 passed in 137.98s.
+- Files: approval_service.py, test_planning_approval.py, REPORT.md, HANDOFF.md. Stage 2C-2 remains out of scope; awaiting GPT review and AGY audit.
+
+# 2026-12-17 — Phase 2C-1 GPT Review Corrections
+- Corrected intrinsic approval evaluation, nonempty/unique/known ID validation, strict TTL checks, and timezone-aware timestamp validation.
+- Approval records are no longer mutated; repository writes preserve supplied UUIDs, return persisted rows, and keep insert-before-supersede ordering under immediate transactions.
+- Expanded tests for stale/missing/expired states, deterministic status, contract changes and unsafe paths, rollback injection, database failures, concurrency, and plan identity.
+- Verification via `.venv`: focused approval/planning/repository tests passed (42); Ruff check and format check passed; full suite passed (948 in 93.79s). Stage 2C-2 remains unimplemented.
+- Files: approval_service.py, repositories.py, test_planning_approval.py, HANDOFF.md, REPORT.md. Awaiting GPT review and AGY audit.
+
+## 2026-12-16 — Phase 2B-3 Stage B Web Mutation Authorization
+- Added FastAPI-independent `authorize_execution_policy`; web authorization is read-only by default, requires server opt-in plus isolated-environment confirmation for ordinary mutations, and denies production aliases/metadata.
+- Added strict request flags/extra-field rejection, loaded YAML `is_production` metadata (default false for legacy YAML), explicit `safety_policy` propagation, and `serve --allow-mutation` (default off); destructive/unknown requests stay blocked and guided remains preview-only.
+- Focused authorization/web/CLI/safety/SSRF/redirect checks: 114 passed. Full suite: 935 passed, 0 warnings; Ruff check passed; Ruff format check passed (215 files).
+- Files: README, safety.py, environment.py, web/app.py, cli/main.py, test_web_trigger_and_cli_serve.py, test_web_professional_dashboard.py, new test_web_mutation_safety.py, new test_mutation_authorization.py, HANDOFF.md. Stage B awaits GPT/AGY review.
+
+## 2026-12-16 — Phase 2B-3 Stage A Policy Permission Decoupling
+- `ExecutionSafetyPolicy.allow_destructive` now accepts `None` for legacy inference or explicit `True`/`False`; destructive evaluation depends only on that resolved permission.
+- Ordinary MUTATING permission remains independent; UNKNOWN and production mutations remain blocked, and classification/overrides are unchanged.
+- Added truth-table, independent-permission, clone, legacy mode and production regression tests; CLI callers retain inferred destructive behavior when they omit the argument.
+- Focused tests: 38 passed; full suite: 911 passed, 0 warnings; Ruff check passed; format check passed (213 files). Phase 2B-3 Stage A awaits GPT review before Stage B.
+
+## 2026-12-16 — Phase 2B-2C CSRF Token Flake Correction
+- Updated `test_stale_stockpile_artifacts_are_ignored_without_stockpile_spec` to inspect visible planning HTML text via `html.parser`, excluding dynamic meta attributes and script/style content.
+- Preserved stale-artifact guarantees by asserting the stale plan ID/title, scenario ID/name, operation ID, and counts `205`/`60` are absent while the no-plan state remains visible.
+- Repeated the affected test 30 times: 30/30 passed; artifact-gating file: 5 passed; no production/security code changed.
+- Verification via `.venv`: Ruff passed; format check passed (213 files); full suite passed (900 passed, 0 warnings). Phase 2B-2C awaits GPT and AGY verification.
+
+## 2026-12-16 — Phase 2B-2C Dashboard CSRF Integration
+- Added `render_authenticated()` using only validated `request.state.session_hash`; covered all authenticated pages and the run-not-found 404, with public login isolated.
+- Inventory: login POST, logout POST, guided POST, conditional planning approval POST, and JS-only GET-default trigger form; one `/api/runs` POST now uses `apiscopeFetch()`, with no XHR or other fetch calls.
+- Added shared session token meta/logout form, same-origin unsafe fetch protection, removed unused legacy helpers, enabled Jinja HTML-safe `tojson`, and verified no-store behavior.
+- Verification via `.venv`: Ruff passed, format passed (213 files), full suite passed (900 passed, 0 warnings); Phase 2B-3 remains pending and this phase awaits GPT/AGY review.
+
+## 2026-12-16 — Phase 2B-2B Targeted GPT Review Corrections
+- `CsrfAuthMiddleware` now treats only `POST /login` as a login submission; every other unsafe `/login` method uses authenticated session-bound CSRF, while POST login behavior is unchanged.
+- Multipart form inspection retains and closes its temporary Starlette `Request` in `finally`; body size limits and parsing semantics remain unchanged.
+- Added regressions for `PUT /login` rejecting the login form token and accepting a session token, and chunked URL-encoded form token extraction with exact downstream body replay.
+- Verification via `.venv`: Ruff check passed; format check passed (212 files); full `pytest tests -q` passed (895 passed, 0 warnings); no Git history operations performed.
+
+## 2026-12-16 — Phase 2B-2B Centralized CSRF Middleware and Login Protection
+- Added pure ASGI authentication-before-CSRF enforcement for every unsafe method, session-bound tokens, strict Origin/Referer checks, duplicate-header rejection, security response headers, and signed login-CSRF cookie/form validation.
+- Files: `src/apiscope/web/app.py`, `src/apiscope/web/security.py`, new `src/apiscope/web/middleware.py`, `tests/conftest.py`, `tests/integration/test_web_auth.py`, new `tests/integration/test_web_csrf_middleware.py`, `tests/unit/test_web_csrf_unit.py`, `tests/unit/test_web_professional_dashboard.py`.
+- Integration tests cover middleware ordering, future methods, login/session token cases, unchanged URL-encoded/chunked/JSON bodies, 413 oversized forms, unsupported content, duplicate headers, origins, and security headers on success/errors/downloads.
+- Verification via `.venv`: Ruff passed; format check passed (212 files); focused auth/middleware tests 65 passed; full suite 893 passed, 0 warnings.
+- Phase 2B-2B awaits GPT source review, then AGY audit; dashboard-wide forms/JavaScript remain 2B-2C. No approval declared.
+
+## 2026-12-16 — Phase 2B-2A CSRF Primitives and Configuration
+- Added validated `APISCOPE_CSRF_SECRET` resolution (32-byte ephemeral process key when absent/empty; explicit values require 32+ non-whitespace characters) and masked `DashboardConfig.csrf_secret` representation; legacy route helpers now use the resolved app-lifetime key.
+- Added pure session-bound and login double-submit CSRF generation/verification helpers with HMAC-SHA256 domain separation, bounded timestamps, constant-time MAC comparison, independent tab tokens and reusable pre-auth binding cookies.
+- Added pure strict Origin/Referer validation for trusted scheme + host, normalized effective ports and IPv6; no proxy-header trust or route enforcement was introduced.
+- Verification via `.venv`: Ruff passed; format check passed (210 files); focused CSRF/web security tests 50 passed; full suite 879 passed, 0 warnings.
+- CSRF enforcement is not yet universal; middleware/templates remain for 2B-2B/2B-2C. Multi-worker deployments must configure a shared explicit CSRF secret. This substep awaits GPT review.
+## 2026-12-16 — Phase 2B-1 Final Security Hardening
+- Rejects whitespace-only passwords while retaining meaningful spaces and the 16-character minimum; direct `create_web_app()` calls without resolved bind config now require an explicit password, while CLI-resolved loopback still generates an ephemeral one and non-loopback still rejects missing credentials.
+- Tests cover sixteen-space rejection, meaningful embedded/trailing spaces, minimum length, direct factory fail-closed behavior, and CLI loopback/non-loopback policy.
+- Updated historical `/healthz` readiness documentation to include all required tables: `runs`, `case_results`, `assertion_results`, `web_sessions`.
+- Verification via `.venv`: Ruff passed; formatting passed (209 files); focused auth/CLI tests 32 passed; full suite 850 passed, 0 warnings.
+- Phase 2B-1 remains subject to final GPT review; 2B-2 and 2B-3 remain deferred.
+## 2026-12-16 — Phase 2B-1 Final GPT Review Corrections
+- `REQUIRED_TABLES` now includes `web_sessions`; readiness fails for otherwise valid databases missing the authentication session table. `/healthz` response format is unchanged.
+- Logout now returns generic HTTP 503 on SQLite/OS revocation errors without success redirect or cookie-clearing response.
+- Planning approval regression now uses a raw lifespan-enabled TestClient and asserts unauthenticated 401; authenticated approval flow remains separate.
+- Verification via `.venv`: Ruff passed; format check passed (209 files); focused healthz/auth/professional-dashboard tests 60 passed; full suite 846 passed, 0 warnings.
+- Phase 2B-1 remains pending GPT source review and AGY independent audit; 2B-2 and 2B-3 remain deferred.
+## 2026-12-16 — Phase 2B-1 GPT Review Corrections
+- Corrected Docker smoke to assert unauthenticated `/api/health` is 401, log in using disposable CI credentials, retain the cookie jar, and assert authenticated empty-history `/api/health` remains 404; `/healthz` unchanged.
+- Empty/unset auth passwords now follow loopback ephemeral/non-loopback reject policy; malformed `APISCOPE_COOKIE_SECURE` now raises `ConfigurationError` (valid true/false, 1/0, yes/no; default false).
+- Added auth regressions for empty/unset bind configurations, cookie flags, session fixation, hash-only persistence, storage/auth DB failure closure, and secret leakage.
+- Verification via `.venv`: Ruff passed; formatting passed (209 files); full suite 844 passed, 0 warnings. `docker compose config -q` passed; Docker daemon unavailable, so runtime smoke was not run.
+- Scope remains Phase 2B-1; session-bound CSRF redesign (2B-2) and mutation safety (2B-3) remain deferred. No approval declared.
+## 2026-12-16 — Phase 2B-1 Single-Operator Authentication
+- Implemented password verification with salted scrypt, loopback-only ephemeral credentials, bind-host enforcement, SQLite `web_sessions` hashed-token storage, absolute TTL, and login/logout routes with protected-route middleware.
+- Public routes: `GET /healthz`, `GET /login`, `POST /login`; every other registered route requires a valid server-side session. Login redirects are restricted to safe local paths.
+- New settings: `APISCOPE_AUTH_PASSWORD`, `APISCOPE_SESSION_TTL_SECONDS` (300–86400; default 28800), and `APISCOPE_COOKIE_SECURE`; `.env.example`, Compose password forwarding, and disposable CI smoke credentials updated.
+- Existing web tests now authenticate through the real login endpoint; new auth integration tests cover every registered route, login/logout, session expiry and loopback/non-loopback handling.
+- Verification: Ruff passed; formatting passed (209 files); full suite 831 passed. Phase 2B-2 universal session-bound CSRF and Phase 2B-3 mutation-safety work remain pending; Docker runtime status was not independently verified in this pass.
+## 2026-12-16 — Phase 2A Dispatch-Evidence Final Corrections
+- Files changed this pass: `src/apiscope/core/executor.py`, `src/apiscope/execution/service.py`, `src/apiscope/execution/models.py`, `tests/unit/test_dispatch_evidence.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- Redirect hop exceptions now preserve prior successful dispatch evidence; initial hop semantics and retries remain unchanged. Workflow deadline and synthetic pre-execution gates carry `False` through CaseResult conversion.
+- Regression coverage includes redirect PoolTimeout/InvalidURL, initial PoolTimeout, setup/test deadline gates, and synthetic gate conversion/coverage classification.
+- Verification via `.venv`: Ruff passed; format check passed (207 files); focused dispatch/workflow tests 46 passed; full suite 827 passed in 66.00s.
+- No known NO_PROXY retry needed; no tests or application behavior outside authorized evidence semantics changed. Phase 2A remains pending GPT review and AGY audit.
+## 2026-12-16 — Phase 2A Final Evidence-Integrity Corrections (`feat/v1-phase-2a-dashboard-config`)
+- Run-history availability is now explicit: `repo.list_runs()` raising sets `run_history_available=False`, `evidence_available=False`, coverage counts/percentages `None` (Not assessed) and `data_state="history_unavailable"`; a successfully retrieved empty list keeps the genuine no-run behaviour with every documented operation untested.
+- Unknown per-case dispatch evidence is never classified as untested or blocked: `_dispatch_evidence_state()` returns attempted (response code or marker `True`), not-dispatched (marker `False`, or SKIPPED/BLOCKED) or unknown (attemptable status, no response code, marker `None`). Operations whose only evidence is unknown are excluded from attempted/blocked/untested, counted in `unknown_dispatch_ops`, and make coverage Not Assessed with an explicit template message; known evidence for the same operation still wins, so valid metrics are preserved when all relevant evidence is known.
+- Workflow execution propagates the marker: `WorkflowStepResult.dispatch_attempted: bool | None` is captured from `DISPATCH_ATTEMPTED_ATTRIBUTE` in both the action and cleanup exception handlers (`None` when the exception carries no marker), set to `True` when a response is received, included in `to_dict()`, and passed through `to_case_result()` into `CaseResult` — so workflow `RunResult`s persist and round-trip the evidence. Correlation IDs are still never used as evidence.
+- PoolTimeout evidence corrected: `httpx.PoolTimeout` is handled before the generic timeout branch and marks dispatch only if an earlier attempt in the same execution already reached the transport (`dispatched_any`); `httpx.InvalidURL` and the loop-exhaustion fallback likewise preserve prior evidence instead of erasing it. ConnectTimeout, ReadTimeout, WriteTimeout, network failures and valid responses keep their existing classification.
+- Files modified: `src/apiscope/web/data_loader.py`, `src/apiscope/web/templates.py`, `src/apiscope/core/executor.py`, `src/apiscope/execution/service.py`, `src/apiscope/execution/models.py`, `tests/unit/test_web_overview_operation_metrics.py`, `tests/unit/test_dispatch_evidence.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Blockers 2 and 3, the nullable SQLite migration and the True/False/NULL round-trip are unchanged.
+- Tests: 26 in `tests/unit/test_web_overview_operation_metrics.py` (adds successful empty history, `list_runs()` raising, unknown evidence from an unmarked exception and from a legacy NULL row, and unknown evidence not hiding a known attempted operation) and 19 in `tests/unit/test_dispatch_evidence.py` (adds single pre-dispatch PoolTimeout, PoolTimeout after an earlier dispatched attempt, workflow action pre-dispatch rejection `False`, workflow post-dispatch network failure `True`, cleanup failure after dispatch `True`, cleanup rejection before dispatch `False`, unmarked workflow executor exception `None`, and `to_dict()`/`to_run_result()`/SQLite retention). No existing test was weakened or deleted.
+- Verification via `.venv`: `ruff check .` All checks passed; `ruff format --check .` 207 files already formatted; `pytest tests -q` 824 passed, 0 warnings with `NO_PROXY`/`no_proxy` unset; as-is this shell shows 81 failed / 743 passed, all caused by the inherited `NO_PROXY=...,[::1],::1` breaking `httpx` (`InvalidURL: Invalid port: ':1]'`) plus downstream CLI exit-code assertions. No staging, commit, push, reset, clean, or stash performed.
+
+## 2026-12-16 — Phase 2A Final Metric Evidence Corrections (`feat/v1-phase-2a-dashboard-config`)
+- Dispatch evidence is now explicit, not inferred from correlation IDs: `RequestExecutor` attaches `dispatch_attempted` to every exception it raises (False for safety-policy, target-policy and request-preparation rejections raised before `_dispatch_hop()` and for `httpx.InvalidURL`; True for timeouts, network errors, `TooManyRedirects`, retry exhaustion and all redirect-phase errors after a response was received), and `RunService` records it on `CaseResult` (True on every received response, tri-state `bool | None` so unmarked/custom executor failures stay unknown rather than fabricated).
+- Persistence: new nullable `case_results.dispatch_attempted INTEGER` column, idempotent migration in `_migrate_case_results_columns`, and `save_run`/`get_run` round-trip that preserves True/False/NULL; all SQL remains in `src/apiscope/data/repositories.py`.
+- Attempted semantics (`web/data_loader.py`): attempted = status in {PASSED, FAILED, ERROR, CLEANUP_FAILED} **and** dispatch evidence (`status_code is not None` or `dispatch_attempted is True`); `SKIPPED`/`BLOCKED` never attempted; a correlation ID alone is never evidence; `CLEANUP_FAILED` is classified by actual dispatch evidence instead of being excluded unconditionally.
+- Run evidence availability: `evidence_available` is False when no run is recorded, when `repo.get_run()` raises, or when it returns `None` for a recorded run; coverage is then "Not assessed" with all operation counts and percentages `None` instead of fabricated zeros. No-run and no-findings states are unchanged, and a successfully retrieved zero-case run is still reported as an observed empty run.
+- Template: a method category with zero documented operations renders "Not assessed" for the whole numerator/denominator metric instead of `0 / 0`; valid categories and overall coverage are unchanged.
+- Files modified: `src/apiscope/core/executor.py`, `src/apiscope/core/results.py`, `src/apiscope/core/run_service.py`, `src/apiscope/data/repositories.py`, `src/apiscope/web/data_loader.py`, `src/apiscope/web/templates.py`, `tests/unit/test_web_overview_operation_metrics.py`, `tests/unit/test_dispatch_evidence.py` (new), `.ai/REPORT.md`, `.ai/HANDOFF.md`. Blockers 2 and 3 and their tests were not reopened.
+- Tests: 21 in `tests/unit/test_web_overview_operation_metrics.py` (rewritten, including pre-dispatch rejection, correlation-ID-alone, post-dispatch transport failure, dispatched vs pre-dispatch `CLEANUP_FAILED`, unavailable persisted evidence, retrieved zero-case run, mutations-only and read-only-only rendering) and 11 new in `tests/unit/test_dispatch_evidence.py` (executor marker contract, RunService recording incl. unknown evidence, repository round-trip and legacy-column read). No existing test was weakened or deleted.
+- Verification via `.venv`: `ruff check .` All checks passed; `ruff format --check .` 207 files already formatted; `pytest tests -q` 811 passed, 0 warnings with `NO_PROXY`/`no_proxy` unset; as-is this shell shows 81 failed / 730 passed, all caused by the inherited `NO_PROXY=...,[::1],::1` breaking `httpx` (`InvalidURL: Invalid port: ':1]'`) plus CLI exit-code assertions downstream of it. No staging, commit, push, reset, clean, or stash performed.
+
+## 2026-12-16 — Phase 2A Targeted Corrections: AGY Audit Blockers 1–3 (`feat/v1-phase-2a-dashboard-config`)
+- Blockers fixed: (1) overview coverage metrics are derived from recorded case evidence per unique operation instead of fabricated/inferred values; (2) StockPile-named artifacts and `/artifacts` project-root + `stockpile_tests` serving are removed unless a StockPile specification is explicitly configured; (3) the already-resolved `AppConfig` is injected CLI `serve` → `create_web_app(app_config=...)` → `RunService(config=...)` → `RequestExecutor(config=...)`, so an overridden invalid environment value is never re-read or re-validated downstream.
+- Files modified: `src/apiscope/web/data_loader.py`, `src/apiscope/web/templates.py`, `src/apiscope/web/app.py`, `src/apiscope/core/run_service.py`, `src/apiscope/cli/main.py`, `tests/unit/test_web_overview_operation_metrics.py` (new), `tests/unit/test_web_artifact_gating.py` (new), `tests/integration/test_web_trigger_and_cli_serve.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- Metric semantics: attempted = status in {PASSED, FAILED, ERROR} **and** dispatch evidence (`status_code is not None` or non-empty `correlation_id`); SKIPPED/BLOCKED/CLEANUP_FAILED never attempted; operations identified by (METHOD, documented path template) so multiple scenarios cannot inflate coverage; blocked only when BLOCKED evidence exists with no executed case; SKIPPED stays untested; categories mutually exclusive; percentages capped at 100 and `None` ("Not assessed") when no specification or denominator exists.
+- Tests added: 21 (11 metric-semantics cases, 5 artifact-isolation and `/artifacts` scoping cases, 5 end-to-end `serve --check-only` precedence and injected-config cases); no existing test was weakened.
+- Verification: `ruff check .` All checks passed; `ruff format --check .` 206 files already formatted; `pytest tests -q` 790 passed, 0 warnings with `NO_PROXY`/`no_proxy` unset; as-is this shell shows 79 failed / 711 passed, all caused by the inherited `NO_PROXY=...,[::1],::1` breaking `httpx` (`InvalidURL: Invalid port: ':1]'`) — 60 direct and 19 CLI exit-code assertions downstream of the same error. No staging, commit, push, reset, clean, or stash performed.
+
+## 2026-12-16 — Phase 2A: Honest Dashboard Data & Configuration Reconciliation (`feat/v1-phase-2a-dashboard-config`, baseline HEAD `7f7c096`)
+- Scope: removed every fabricated dashboard fallback (StockPile 60/30/30 operation counts, canned completed stages, "90 unresolved fixtures", 30/30 preview counts, canned trust findings, implicit `stockpile_tests/*` loading) and reconciled runtime configuration to `APISCOPE_DB_PATH`/`APISCOPE_HOST`/`APISCOPE_PORT` with explicit CLI > environment > default precedence; Gemini/OpenAI/Groq provider configuration preserved untouched.
+- Files modified: `src/apiscope/web/data_loader.py`, `src/apiscope/web/templates.py` (empty-state safety only), `src/apiscope/core/config.py`, `src/apiscope/cli/main.py` (`serve` defaults only), `.env.example`, `tests/unit/test_web_professional_dashboard.py`, `tests/unit/test_core.py`, `tests/unit/test_ai_generator.py`, `tests/integration/test_web_trigger_and_cli_serve.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- Tests: 13 added (5 dashboard honesty/empty-state, 5 configuration, 2 CLI serve precedence, 1 Gemini preservation); 2 existing assertions that depended on fabricated fallback data were updated and documented; `pytest tests -q` 769 passed (756 baseline + 13 new) with `NO_PROXY` unset, and 70 failed / 699 passed as-is — the 64 pre-existing `NO_PROXY`/`httpx` environment failures plus the 6 new tests that build a web app or invoke `serve`.
+- Ruff: `ruff check .` All checks passed; `ruff format --check .` 204 files already formatted.
+- Preservation: no changes to auth/CSRF logic, `POST /api/planning/approve`, `/healthz`, `/api/health`, Dockerfile/Compose/CI, execution safety policy, async/SSE, `src/apiscope/data/repository.py`, `src/apiscope/benchmarking/service.py`, `benchmarks/task28/`, `sample_app/`, or StockPile fixtures; no staging, commit, push, reset, clean, or stash performed.
+
+## 2026-12-16 — Phase 1B: Core Python Bug Fixes & Hardening (`feat/v1-phase-1b-core-hardening`, baseline HEAD `145b3cb`)
+- Verified defects fixed: swallowed SQLite migration errors in `initialize_schema()` (now propagates, idempotent, race-tolerant) and `ApiKeyAuth` crash in `TestDefinition.to_http_request()`; latency environment guard probed and found correct (not reproduced, no source change).
+- Files modified: `src/apiscope/data/repositories.py`, `src/apiscope/definitions/models.py`, `README.md` (4 incorrect CLI flags: `--env-name`→`--environment`, `--db-path`→`--db`, `--use-ai`→`--ai`, `--allow-mutations`→`--allow-mutation`, each confirmed against `.venv` `--help`), `.ai/REPORT.md`, `.ai/HANDOFF.md`.
+- Tests added: 5 in `tests/unit/test_repositories.py`, 2 in `tests/unit/test_definitions.py`, 7 parametrized characterization cases in `tests/unit/test_latency_drift.py` (14 total).
+- Verification: `ruff check .` All checks passed; `ruff format --check .` 204 files already formatted; `pytest tests -q` 756 passed (742 baseline + 14 new) with `NO_PROXY` unset, and 64 failed / 692 passed as-is — identical to the pre-existing `NO_PROXY`/`httpx` environment failures.
+- Deferred as instructed (untouched): `src/apiscope/data/repository.py` + `BaseRepository` re-export, duplicate return in `src/apiscope/benchmarking/service.py`; no staging, commit, or push performed.
+
 ## 2026-12-16 — Phase 1A CI Smoke Corrections
 - Files changed for this correction: `.github/workflows/ci.yml`, `.ai/REPORT.md`.
 - Exported `APISCOPE_HOST_PORT=18000` before both Compose starts; Compose maps loopback host 18000 to container 8000, while custom PORT=9090 remains unchanged.
@@ -31,4 +218,27 @@
 - Deleted unreferenced `test_out/` (added to `.gitignore`), `TASK_29_RELEASE_ENGINEERING_REPORT.md`, `examples/stockpile_env.yaml`, and 6 unreferenced files in `stockpile_tests/`; kept 13 referenced StockPile files.
 - Verified via `.venv`: `ruff check .` (passed), `ruff format --check .` (200 files formatted), `pytest tests -q` (722 passed in 52.68s, 0 warnings).
 - Next: Review and approve Step 1 implementation plan in `.ai/HANDOFF.md` (`State: PLAN_REVIEW`).
-
+# 2026-12-17 — Phase 2C-1 SQLite Planning Approvals
+- Added SQLite planning approval schema, indexes/readiness inclusion, 5-second connection busy timeout, typed repository with immediate replacement transactions, and UUID4 plan IDs.
+- Added canonical SHA-256 plan/scenario/contract fingerprints and SQLite-backed approval service with expiration, revocation, pseudonymous actors, stale checks, fail-closed AI proposal overlays, and safe contract path resolution.
+- Added `tests/unit/test_planning_approval.py`. Verification via `.venv`: `ruff check .` passed; `ruff format --check .` passed (217 files); `pytest tests -q` passed (938 passed, 0 warnings). Stage 2C-2 web/dashboard/workflow integration remains outstanding; contract references are interpreted as workspace-root relative paths (absolute in-root paths are accepted).
+- Files: connection.py, repositories.py, planning/service.py, new planning/approval_service.py, new test_planning_approval.py, REPORT.md, HANDOFF.md.
+# 2026-12-18 — Phase 2D-1 SQLite Job Persistence Foundation
+- Added `JobRecord`, job lifecycle/error contracts, `jobs`/`job_events` schema and indexes, queue creation/claiming, cancellation, completion/failure, progress, replay, recovery, and explicit terminal/event retention in `repositories.py`.
+- Added focused file-backed tests for schema readiness, lifecycle, cancellation ordering, concurrent claims, queue capacity, and `ON DELETE SET NULL` with FK enforcement.
+- Verification: focused job tests 5 passed; full `pytest tests -q` 981 passed in 131.36s; Ruff passed; format check passed (219 files); `git diff --check` passed.
+- Files: `src/apiscope/data/repositories.py`, `tests/unit/test_job_repository.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Branch `feat/v1-phase-2b-auth-csrf-mutation`, HEAD `c22fdb2304e869adb6ea6def96d39c5135b3b818`; unstaged and uncommitted.
+- Deferred: no worker/API/SSE implementation. Broader required edge-case coverage (event pruning/replay boundaries, recovery/pruning age cap, injected rollback failures, and capacity concurrency) is not yet present in tests; data-layer validation does not sanitize caller-provided error strings.
+# 2026-12-18 — Phase 2D-1 Consolidated Corrections
+- Corrected job event integrity, atomic failure and completion with optional run attachment, canonical `ExecutionMode` safety values, typed job payload allowlists, monotonic progress totals, and fail-closed event retention; added the queue claim index and consistent SQLite error wrapping.
+- Expanded focused tests for concurrent queue capacity and cancellation/failure, recovery rollback, pruning, event retention/boundaries, payload validation, progress event restrictions, run FK attachment, and transaction rollback.
+- Verification pending final batch in this correction turn.
+- Files: `src/apiscope/data/repositories.py`, `tests/unit/test_job_repository.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`; review archive will be written to the repository parent as specified.
+- Branch/HEAD retained: `feat/v1-phase-2b-auth-csrf-mutation` / `c22fdb2304e869adb6ea6def96d39c5135b3b818`; no Git history operations.
+- Final correction verification: focused job tests 15 passed; full `pytest tests -q` 991 passed in 151.08s; Ruff check passed; format check passed (219 files); compileall passed; CRLF-aware diff check passed. Architecture/layering checks are not configured in repository CI.
+# 2026-12-18 — Phase 2D-2 Background Job Execution
+- Added a single daemon JobManager worker per canonical file-backed DB path, SQLite FIFO consumption, wake/polling, operator cancellation signals, guarded lifecycle and bounded lingering shutdown; wired startup recovery/pruning into FastAPI lifespan.
+- Added cooperative `JobCanceledError`, RunService case progress/abort and owned-executor cleanup, GuidedWorkflowService stage callbacks/abort, and extracted the safe suite loader into core.
+- Worker revalidates paths and current safety permissions, checks current planning fingerprints/approval storage, isolates guided artifacts, forces offline/no-AI preview, persists bounded summaries and run references, and retries only transient terminal writes.
+- Verification: focused execution/lifespan batch 113 passed; full `pytest tests -q` 1005 passed in 152.82s; Ruff and format checks passed (225 files); compileall and architecture/layering scan passed; CRLF-aware diff check passed. Known run-save/completion crash window and single-process worker limitation are documented in HANDOFF; HTTP job APIs remain Phase 2D-3.
+- Files include new cancellation/suite-loader/jobs modules and manager/lifespan/service tests, plus updates to executor, RunService, GuidedWorkflowService, web app, and this documentation. Original uncommitted Phase 2D-1 files are retained in the cumulative review archive.

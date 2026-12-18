@@ -6,6 +6,7 @@ percentile latency computations, and Windows filesystem connection closing.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,7 +15,90 @@ import pytest
 from apiscope.core.exceptions import ConfigurationError
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.connection import DatabaseManager
-from apiscope.data.repositories import MAX_HISTORY_LIMIT, RunRepository
+from apiscope.data.repositories import (
+    MAX_HISTORY_LIMIT,
+    RunRepository,
+    initialize_schema,
+)
+
+LEGACY_CASE_RESULTS_DDL = """
+    CREATE TABLE case_results (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        case_order INTEGER NOT NULL,
+        test_name TEXT NOT NULL,
+        module TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        verified INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        url TEXT NOT NULL,
+        status_code INTEGER,
+        elapsed_ms REAL,
+        request_headers_json TEXT NOT NULL,
+        response_headers_json TEXT NOT NULL,
+        extracted_variables_json TEXT NOT NULL,
+        extraction_errors_json TEXT NOT NULL,
+        error_message TEXT,
+        skip_reason TEXT,
+        row_index INTEGER
+    );
+"""
+
+FULL_LEGACY_SCHEMA = (
+    """
+    CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        environment_name TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL,
+        duration_ms REAL NOT NULL,
+        total_tests INTEGER NOT NULL,
+        passed_tests INTEGER NOT NULL,
+        failed_tests INTEGER NOT NULL,
+        error_tests INTEGER NOT NULL,
+        skipped_tests INTEGER NOT NULL,
+        has_warnings INTEGER NOT NULL DEFAULT 0
+    );
+    """,
+    LEGACY_CASE_RESULTS_DDL,
+    """
+    CREATE TABLE assertion_results (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        case_result_id INTEGER NOT NULL,
+        assertion_order INTEGER NOT NULL,
+        rule_type TEXT NOT NULL,
+        passed INTEGER NOT NULL,
+        expected_json TEXT,
+        actual_json TEXT,
+        message TEXT NOT NULL
+    );
+    """,
+    "CREATE INDEX idx_case_results_run_id ON case_results (run_id);",
+    "CREATE INDEX idx_case_results_module ON case_results (module);",
+    "CREATE INDEX idx_assertion_results_case_id ON assertion_results (case_result_id);",
+    "CREATE INDEX idx_runs_started_at ON runs (started_at);",
+)
+
+
+def _create_legacy_database(db_path: Path, full_schema: bool = False) -> None:
+    """Create a pre-migration database whose case_results lacks migrated columns."""
+    conn = sqlite3.connect(db_path)
+    try:
+        statements = FULL_LEGACY_SCHEMA if full_schema else (LEGACY_CASE_RESULTS_DDL,)
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _case_results_columns(db_path: Path) -> list[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return [row[1] for row in conn.execute("PRAGMA table_info(case_results)")]
+    finally:
+        conn.close()
 
 
 def _make_dummy_case(
@@ -445,3 +529,144 @@ def test_database_manager_context_and_transaction_rollback(
         rows = conn.execute("SELECT * FROM test_data;").fetchall()
         assert len(rows) == 1
         assert rows[0]["name"] == "alice"
+
+
+def test_legacy_database_migration_adds_missing_case_result_columns(
+    tmp_path: Path,
+) -> None:
+    """A pre-migration case_results table gains response_body and correlation_id."""
+    db_path = tmp_path / "legacy.db"
+    _create_legacy_database(db_path)
+    assert "response_body" not in _case_results_columns(db_path)
+
+    db_mgr = DatabaseManager(db_path)
+    try:
+        RunRepository(db_mgr)
+    finally:
+        db_mgr.close()
+
+    columns = _case_results_columns(db_path)
+    assert "response_body" in columns
+    assert "correlation_id" in columns
+
+
+def test_repeated_initialization_does_not_duplicate_migrated_columns(
+    tmp_path: Path,
+) -> None:
+    """Re-running initialization on a migrated database stays idempotent."""
+    db_path = tmp_path / "idempotent.db"
+    _create_legacy_database(db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        initialize_schema(conn)
+        initialize_schema(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+    columns = _case_results_columns(db_path)
+    assert columns.count("response_body") == 1
+    assert columns.count("correlation_id") == 1
+
+
+def test_migration_failure_propagates_instead_of_being_swallowed(
+    tmp_path: Path,
+) -> None:
+    """A genuine SQLite migration failure must reach the caller."""
+    db_path = tmp_path / "readonly.db"
+    _create_legacy_database(db_path, full_schema=True)
+
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            initialize_schema(conn)
+    finally:
+        conn.close()
+
+    assert "response_body" not in _case_results_columns(db_path)
+
+
+def test_concurrent_migration_race_is_tolerated(tmp_path: Path) -> None:
+    """A duplicate-column error caused by a concurrent migrator is not fatal."""
+
+    class _ConcurrentMigratorConnection:
+        """Delegates to a real connection while another migrator wins the race."""
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+            self._injected = False
+
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            if sql.startswith("ALTER TABLE") and not self._injected:
+                self._injected = True
+                self._conn.execute(sql)
+            return self._conn.execute(sql, *args)
+
+    db_path = tmp_path / "race.db"
+    _create_legacy_database(db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        initialize_schema(_ConcurrentMigratorConnection(conn))
+        conn.commit()
+    finally:
+        conn.close()
+
+    columns = _case_results_columns(db_path)
+    assert "response_body" in columns
+    assert "correlation_id" in columns
+
+
+def test_migrated_legacy_database_supports_repository_operations(
+    tmp_path: Path,
+) -> None:
+    """Repository persistence works against a migrated legacy database."""
+    db_path = tmp_path / "migrated_ops.db"
+    _create_legacy_database(db_path)
+
+    case = CaseResult(
+        test_name="Migrated case",
+        module="legacy",
+        tags=["migration"],
+        status=CaseStatus.PASSED,
+        verified=True,
+        method="GET",
+        url="https://api.example.com/legacy",
+        status_code=200,
+        elapsed_ms=33.0,
+        request_headers={},
+        response_headers={},
+        assertion_results=[],
+        extracted_variables={},
+        extraction_errors=[],
+        response_body='{"ok": true}',
+        correlation_id="corr-legacy-1",
+    )
+    t0 = datetime(2026, 11, 12, 10, 0, 0, tzinfo=UTC)
+    run = RunResult(
+        run_id="run-legacy-1",
+        environment_name="staging",
+        started_at=t0,
+        finished_at=t0,
+        duration_ms=33.0,
+        total_tests=1,
+        passed_tests=1,
+        failed_tests=0,
+        error_tests=0,
+        skipped_tests=0,
+        results=[case],
+    )
+
+    db_mgr = DatabaseManager(db_path)
+    try:
+        repo = RunRepository(db_mgr)
+        repo.save_run(run)
+        fetched = repo.get_run("run-legacy-1")
+    finally:
+        db_mgr.close()
+
+    assert fetched is not None
+    assert len(fetched.results) == 1
+    assert fetched.results[0].response_body == '{"ok": true}'
+    assert fetched.results[0].correlation_id == "corr-legacy-1"

@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.config import AppConfig, get_config
 from apiscope.core.exceptions import (
     InvalidRequestError,
@@ -43,6 +44,20 @@ IDEMPOTENT_METHODS: frozenset[HttpMethod] = frozenset(
         HttpMethod.OPTIONS,
     }
 )
+
+DISPATCH_ATTEMPTED_ATTRIBUTE = "dispatch_attempted"
+
+
+def mark_dispatch_evidence(error: Exception, attempted: bool) -> Exception:
+    """Attach explicit dispatch-attempt evidence to an exception before it propagates.
+
+    A correlation ID is assigned before execution and proves nothing about whether a
+    request reached the HTTP transport, so callers rely on this marker to distinguish
+    a rejection raised before dispatch from a request that was actually dispatched.
+    """
+    setattr(error, DISPATCH_ATTEMPTED_ATTRIBUTE, attempted)
+    return error
+
 
 TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 MAX_RETRY_LIMIT: int = 10
@@ -427,6 +442,9 @@ class RequestExecutor:
         total_attempts = 1 + (max_retries if can_retry else 0)
         attempt = 0
         hop_elapsed_ms = 0.0
+        # Tracks whether any attempt in this hop already reached the transport, so a
+        # later pool-acquisition failure cannot erase earlier dispatch evidence.
+        dispatched_any = False
 
         while attempt < total_attempts:
             attempt += 1
@@ -454,6 +472,7 @@ class RequestExecutor:
                     request_kwargs["timeout"] = timeout
 
                 raw_response = self._client.request(**request_kwargs)
+                dispatched_any = True
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
 
                 # Evaluate transient retry criteria
@@ -473,7 +492,30 @@ class RequestExecutor:
 
                 return raw_response, hop_elapsed_ms
 
+            except httpx.PoolTimeout as exc:
+                # A pool timeout means no connection could be acquired, so the request
+                # was never sent to the target unless an earlier attempt already was.
+                hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
+                self.logger.warning(
+                    "Connection pool timeout for HTTP %s %s: %s",
+                    method,
+                    sanitized_url,
+                    exc,
+                )
+                if can_retry and attempt < total_attempts:
+                    self._backoff(attempt)
+                    continue
+                raise mark_dispatch_evidence(
+                    RequestTimeoutError(
+                        f"Request to '{sanitized_url}' timed out after {timeout}s "
+                        f"while acquiring a connection: "
+                        f"{redact_sensitive_text(str(exc))}"
+                    ),
+                    dispatched_any,
+                ) from exc
+
             except httpx.TimeoutException as exc:
+                dispatched_any = True
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
                 self.logger.warning(
                     "Timeout executing HTTP %s %s: %s",
@@ -484,21 +526,31 @@ class RequestExecutor:
                 if can_retry and attempt < total_attempts:
                     self._backoff(attempt)
                     continue
-                raise RequestTimeoutError(
-                    f"Request to '{sanitized_url}' timed out after {timeout}s: "
-                    f"{redact_sensitive_text(str(exc))}"
+                raise mark_dispatch_evidence(
+                    RequestTimeoutError(
+                        f"Request to '{sanitized_url}' timed out after {timeout}s: "
+                        f"{redact_sensitive_text(str(exc))}"
+                    ),
+                    True,
                 ) from exc
 
             except httpx.InvalidURL as exc:
-                raise InvalidRequestError(
-                    f"Malformed or invalid request URL '{sanitized_url}': "
-                    f"{redact_sensitive_text(str(exc))}"
+                raise mark_dispatch_evidence(
+                    InvalidRequestError(
+                        f"Malformed or invalid request URL '{sanitized_url}': "
+                        f"{redact_sensitive_text(str(exc))}"
+                    ),
+                    dispatched_any,
                 ) from exc
 
             except httpx.TooManyRedirects as exc:
-                raise NetworkExecutionError(
-                    f"Too many redirects encountered for '{sanitized_url}': "
-                    f"{redact_sensitive_text(str(exc))}"
+                dispatched_any = True
+                raise mark_dispatch_evidence(
+                    NetworkExecutionError(
+                        f"Too many redirects encountered for '{sanitized_url}': "
+                        f"{redact_sensitive_text(str(exc))}"
+                    ),
+                    True,
                 ) from exc
 
             except (
@@ -507,6 +559,7 @@ class RequestExecutor:
                 httpx.ProtocolError,
                 httpx.RequestError,
             ) as exc:
+                dispatched_any = True
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
                 self.logger.warning(
                     "Network error executing HTTP %s %s: %s",
@@ -517,13 +570,19 @@ class RequestExecutor:
                 if can_retry and attempt < total_attempts:
                     self._backoff(attempt)
                     continue
-                raise NetworkExecutionError(
-                    f"Network error executing HTTP {method} "
-                    f"'{sanitized_url}': {redact_sensitive_text(str(exc))}"
+                raise mark_dispatch_evidence(
+                    NetworkExecutionError(
+                        f"Network error executing HTTP {method} "
+                        f"'{sanitized_url}': {redact_sensitive_text(str(exc))}"
+                    ),
+                    True,
                 ) from exc
 
-        raise NetworkExecutionError(
-            f"Execution failed for HTTP {method} '{sanitized_url}'."
+        raise mark_dispatch_evidence(
+            NetworkExecutionError(
+                f"Execution failed for HTTP {method} '{sanitized_url}'."
+            ),
+            dispatched_any,
         )
 
     def execute(self, request: HttpRequest) -> HttpResponse:
@@ -544,19 +603,28 @@ class RequestExecutor:
             RequestTimeoutError: If execution exceeds configured timeout.
             NetworkExecutionError: If connection or transport failures occur.
         """
-        # Validate against execution safety policy if configured
-        if self.safety_policy is not None:
-            self.safety_policy.validate_request(request)
+        # Everything rejected before the first transport call proves that no HTTP
+        # dispatch occurred, so the evidence marker is set explicitly to False.
+        try:
+            if self.safety_policy is not None:
+                self.safety_policy.validate_request(request)
 
-        # Validate initial target URL against security access policy
-        self.policy.validate_url(request.url)
+            # Validate initial target URL against security access policy
+            self.policy.validate_url(request.url)
+
+            headers, params, auth_param, body_kwargs = self._prepare_request_kwargs(
+                request
+            )
+        except Exception as exc:
+            if isinstance(exc, JobCanceledError):
+                raise
+            mark_dispatch_evidence(exc, False)
+            raise
 
         sanitized_initial_url = _sanitize_url(request.url)
         max_retries = min(request.max_retries, MAX_RETRY_LIMIT)
         is_idempotent = request.method in IDEMPOTENT_METHODS
         can_retry = is_idempotent or request.retry_non_idempotent
-
-        headers, params, auth_param, body_kwargs = self._prepare_request_kwargs(request)
 
         current_url = request.url
         current_method = request.method.value
@@ -601,17 +669,25 @@ class RequestExecutor:
 
                 redirect_count += 1
                 if redirect_count > MAX_REDIRECT_LIMIT:
-                    raise NetworkExecutionError(
-                        f"Too many redirects for '{sanitized_initial_url}': "
-                        f"exceeded maximum redirect limit of {MAX_REDIRECT_LIMIT}."
+                    raise mark_dispatch_evidence(
+                        NetworkExecutionError(
+                            f"Too many redirects for '{sanitized_initial_url}': "
+                            f"exceeded maximum redirect limit of {MAX_REDIRECT_LIMIT}."
+                        ),
+                        True,
                     )
 
                 # Resolve relative or absolute redirect URL
                 try:
                     resolved_url = urllib.parse.urljoin(current_url, location)
                 except Exception as exc:
-                    raise InvalidRequestError(
-                        f"Malformed redirect Location header '{location}': {exc}"
+                    if isinstance(exc, JobCanceledError):
+                        raise
+                    raise mark_dispatch_evidence(
+                        InvalidRequestError(
+                            f"Malformed redirect Location header '{location}': {exc}"
+                        ),
+                        True,
                     ) from exc
 
                 # Parse and validate protocol scheme
@@ -619,27 +695,46 @@ class RequestExecutor:
                     parsed_next = urllib.parse.urlsplit(resolved_url)
                     next_scheme = (parsed_next.scheme or "").lower()
                 except Exception as exc:
-                    raise InvalidRequestError(
-                        f"Malformed redirect URL '{_sanitize_url(resolved_url)}': {exc}"
+                    if isinstance(exc, JobCanceledError):
+                        raise
+                    raise mark_dispatch_evidence(
+                        InvalidRequestError(
+                            f"Malformed redirect URL '{_sanitize_url(resolved_url)}': "
+                            f"{exc}"
+                        ),
+                        True,
                     ) from exc
 
                 if not next_scheme or next_scheme not in self.policy.allowed_schemes:
                     allowed_s = ", ".join(sorted(self.policy.allowed_schemes))
-                    raise InvalidRequestError(
-                        f"Unsupported redirect protocol '{next_scheme}' in "
-                        f"'{_sanitize_url(resolved_url)}'. Permitted: {allowed_s}"
+                    raise mark_dispatch_evidence(
+                        InvalidRequestError(
+                            f"Unsupported redirect protocol '{next_scheme}' in "
+                            f"'{_sanitize_url(resolved_url)}'. Permitted: {allowed_s}"
+                        ),
+                        True,
                     )
 
                 # Redirect loop detection
                 if resolved_url in visited_urls:
-                    raise NetworkExecutionError(
-                        f"Redirect loop detected: '{_sanitize_url(resolved_url)}' "
-                        "has already been visited in this redirect chain."
+                    raise mark_dispatch_evidence(
+                        NetworkExecutionError(
+                            f"Redirect loop detected: '{_sanitize_url(resolved_url)}' "
+                            "has already been visited in this redirect chain."
+                        ),
+                        True,
                     )
                 visited_urls.add(resolved_url)
 
-                # Validate redirect target against TargetAccessPolicy
-                self.policy.validate_url(resolved_url)
+                # Validate redirect target against TargetAccessPolicy. A response was
+                # already received, so any rejection here is still a dispatched request.
+                try:
+                    self.policy.validate_url(resolved_url)
+                except Exception as exc:
+                    if isinstance(exc, JobCanceledError):
+                        raise
+                    mark_dispatch_evidence(exc, True)
+                    raise
 
                 # Check same-origin for credential stripping (RFC 7235 Section 2.2)
                 if not _is_same_origin(current_url, resolved_url):
@@ -684,17 +779,23 @@ class RequestExecutor:
                 }
                 hop_can_retry = hop_idempotent or request.retry_non_idempotent
 
-                raw_response, hop_elapsed = self._dispatch_hop(
-                    method=current_method,
-                    url=current_url,
-                    headers=current_headers,
-                    params=current_params,
-                    auth=current_auth,
-                    body_kwargs=current_body_kwargs,
-                    timeout=request.timeout,
-                    max_retries=max_retries,
-                    can_retry=hop_can_retry,
-                )
+                try:
+                    raw_response, hop_elapsed = self._dispatch_hop(
+                        method=current_method,
+                        url=current_url,
+                        headers=current_headers,
+                        params=current_params,
+                        auth=current_auth,
+                        body_kwargs=current_body_kwargs,
+                        timeout=request.timeout,
+                        max_retries=max_retries,
+                        can_retry=hop_can_retry,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, JobCanceledError):
+                        raise
+                    mark_dispatch_evidence(exc, True)
+                    raise
                 total_elapsed_ms += hop_elapsed
 
         final_url = (

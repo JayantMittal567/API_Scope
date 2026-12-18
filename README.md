@@ -74,7 +74,7 @@ Analyze an API specification, reconcile against source code, synthesize a balanc
 
 ```bash
 # Offline analysis (no external credentials required)
-apiscope guided --spec sample_app/openapi.yaml --repo sample_app --env-name test
+apiscope guided --spec sample_app/openapi.yaml --repo sample_app --environment test
 ```
 
 ### 4.2 Interactive Web Dashboard
@@ -82,9 +82,20 @@ apiscope guided --spec sample_app/openapi.yaml --repo sample_app --env-name test
 Launch the zero-build developer dashboard:
 
 ```bash
-apiscope serve --host 127.0.0.1 --port 8000 --db-path .apiscope/history.db
+apiscope serve --host 127.0.0.1 --port 8000 --db .apiscope/history.db
 ```
 The dashboard provides visual trend charts, guided workflow inspection, run drill-downs, and module health matrices with CSRF protection and exact-origin restrictions.
+
+Dashboard execution is read-only by default. Enabling ordinary mutations requires
+starting the server with `--allow-mutation` and confirming an isolated environment
+in the request. Production environments remain blocked, and destructive or unknown
+operations stay blocked through the dashboard. Guided runs remain preview-only.
+
+Planning approvals use the dashboard's `.apiscope/history.db` by default. CLI
+`compile-plan`, `prepare-tests`, and `guided` reuse that database when it exists;
+otherwise AI proposals remain blocked. Set `APISCOPE_DB_PATH` to select a shared
+database explicitly. If the dashboard was started with a custom `serve --db` path,
+set `APISCOPE_DB_PATH` to that same path for separate CLI invocations.
 
 ### 4.3 Independent Defect-Detection Benchmark (Task 28 Reproduction)
 
@@ -110,7 +121,7 @@ ApiScope operates 100% offline by default. To optionally enable AI-assisted plan
    ```
 3. Run planning with AI opt-in:
    ```bash
-   apiscope plan-tests --spec sample_app/openapi.yaml --use-ai
+   apiscope plan-tests --spec sample_app/openapi.yaml --ai
    ```
 ApiScope enforces token budgets, caches responses deterministically, and never makes unauthorized external network calls.
 
@@ -177,7 +188,7 @@ The `apiscope` CLI exposes 25 specialized commands:
 
 1. **Execution Safety Policy**:
    - By default, ApiScope executes in `READ_ONLY` mode.
-   - Mutating operations (`POST`, `PUT`, `PATCH`, `DELETE`) are strictly blocked unless explicit `--allow-mutations` authorization is granted.
+   - Mutating operations (`POST`, `PUT`, `PATCH`, `DELETE`) are strictly blocked unless explicit `--allow-mutation` authorization is granted.
    - Mutations against production environment designations (`prod`, `production`, `live`) are unconditionally rejected.
 2. **SSRF Guardrails**:
    - `TargetAccessPolicy` blocks requests to private/loopback IP ranges unless explicitly whitelisted via origin or host allowlists.

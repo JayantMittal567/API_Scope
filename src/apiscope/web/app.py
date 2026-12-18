@@ -6,19 +6,31 @@ Task 27: Professional Dashboard, Guided Project Analysis & Evidence-Driven UX.
 
 from __future__ import annotations
 
+import html
 import json
+import os
+import secrets
 import sqlite3
+import sys
 import urllib.parse
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-from fastapi import FastAPI, Query, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+)
 
 from apiscope.analysis.health_models import ModuleHealthReport
 from apiscope.analysis.health_service import HealthService
@@ -32,33 +44,52 @@ from apiscope.analysis.zombie_service import (
     ZombieService,
     load_access_log,
 )
+from apiscope.core.config import AppConfig
 from apiscope.core.exceptions import (
     ApiScopeError,
     ConfigurationError,
     DefinitionError,
+    ExecutionSafetyError,
     PathTraversalError,
 )
 from apiscope.core.logging_config import get_logger, redact_sensitive_text
 from apiscope.core.results import RunResult
 from apiscope.core.run_service import RunService
+from apiscope.core.safety import authorize_execution_policy
+from apiscope.core.suite_loader import load_suite_safely as _load_suite_safely
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
+    MalformedApprovalRecordError,
+    PlanningApprovalRepository,
     RunRepository,
+    SessionRepository,
     check_database_readiness,
     initialize_database,
 )
 from apiscope.definitions.collection import (
-    TestCollection,
-    load_collection,
     validate_safe_path,
 )
 from apiscope.definitions.environment import load_environment
-from apiscope.definitions.yaml_loader import load_test_definition
 from apiscope.generators.ai_generator import AiGeneratorService, LLMConfig
 from apiscope.generators.openapi_importer import OpenAPISpec, load_openapi_spec
 from apiscope.orchestration.models import GuidedWorkflowOptions
 from apiscope.orchestration.service import GuidedWorkflowService
+from apiscope.planning.approval_service import (
+    ApprovalError,
+    ApprovalStorageError,
+    PlanningApprovalService,
+    StalePlanError,
+)
+from apiscope.planning.service import TestPlanningService
 from apiscope.reports.report_service import ReportFormat, ReportService
+from apiscope.web.auth import (
+    SESSION_COOKIE,
+    hash_password,
+    is_loopback_host,
+    session_times,
+    token_hash,
+    verify_password,
+)
 from apiscope.web.data_loader import (
     find_artifact_path,
     get_execution_data,
@@ -67,16 +98,32 @@ from apiscope.web.data_loader import (
     get_overview_data,
     get_planning_data,
     get_trust_data,
+    resolve_planning_plan_path,
 )
+from apiscope.web.jobs import create_jobs_router
+from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
-    generate_csrf_token,
+    generate_login_csrf_tokens,
+    generate_session_csrf_token,
+    resolve_csrf_secret,
     sanitize_display_context,
     validate_artifact_filename,
-    verify_csrf_token,
 )
 from apiscope.web.templates import create_jinja_environment
 
 logger = get_logger("web")
+
+
+def _safe_next(value: str) -> str:
+    """Accept only local absolute paths, rejecting protocol-relative redirects."""
+    if not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return "/"
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return urllib.parse.urlunsplit(
+        ("", "", parsed.path or "/", parsed.query, parsed.fragment)
+    )
 
 
 @dataclass(frozen=True)
@@ -98,7 +145,7 @@ class DashboardConfig:
     environment_name: str = "test"
     is_isolated_env: bool = False
     allow_mutation: bool = False
-    csrf_secret: str = "apiscope-web-dashboard-csrf-secret"
+    csrf_secret: str | None = field(default=None, repr=False)
 
     __test__ = False
 
@@ -111,7 +158,10 @@ class TriggerRunRequest(BaseModel):
     module: str | None = None
     tags: list[str] | None = None
     data_file: str | None = None
-    allow_mutation: bool = False
+    allow_mutation: StrictBool = False
+    confirm_isolated_env: StrictBool = False
+
+    model_config = ConfigDict(extra="forbid")
 
     __test__ = False
 
@@ -122,6 +172,32 @@ class ApproveSuiteRequest(BaseModel):
     suite_path: str
     output_path: str | None = None
 
+    __test__ = False
+
+
+class PlanningDecisionRequest(BaseModel):
+    expected_plan_hash: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    scenario_ids: list[StrictStr] = Field(min_length=1, max_length=100)
+    reason: StrictStr | None = Field(default=None, max_length=500)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("scenario_ids")
+    @classmethod
+    def validate_scenario_ids(cls, value: list[str]) -> list[str]:
+        if any(not item for item in value) or len(set(value)) != len(value):
+            raise ValueError("scenario_ids must be non-empty and unique")
+        return value
+
+    __test__ = False
+
+
+class PlanningApprovalRequest(PlanningDecisionRequest):
+    ttl_days: StrictInt = Field(default=7, ge=1, le=30)
+    __test__ = False
+
+
+class PlanningRevocationRequest(PlanningDecisionRequest):
     __test__ = False
 
 
@@ -139,63 +215,237 @@ class AiGenerateSuiteRequest(BaseModel):
     __test__ = False
 
 
-def _load_suite_safely(suite_path: str, base_dir: Path) -> TestCollection:
-    """Safely validate, read, and load a TestCollection or single TestDefinition."""
-    safe_path = validate_safe_path(base_dir=base_dir, ref_path=suite_path)
-    if not safe_path.is_file():
-        raise DefinitionError(f"Test suite file not found: '{suite_path}'")
-
-    try:
-        content = safe_path.read_text(encoding="utf-8")
-        data = yaml.safe_load(content)
-    except Exception as err:
-        raise DefinitionError(
-            f"Error reading test suite '{suite_path}': {err}"
-        ) from err
-
-    if not isinstance(data, dict):
-        raise DefinitionError(
-            f"Test suite '{suite_path}' is not a valid dictionary mapping."
-        )
-
-    if "tests" in data:
-        return load_collection(safe_path, base_dir=base_dir)
-    elif "request" in data:
-        test_def = load_test_definition(safe_path)
-        return TestCollection(
-            name=test_def.name,
-            module=test_def.module,
-            tags=list(test_def.tags),
-            tests=[test_def],
-            base_dir=safe_path.parent,
-            file_path=safe_path,
-        )
-    else:
-        raise DefinitionError(
-            f"Test suite '{suite_path}' must contain either 'tests' or 'request'."
-        )
-
-
 def create_web_app(
     config: DashboardConfig | None = None,
     run_service: RunService | None = None,
+    app_config: AppConfig | None = None,
+    run_service_factory: Callable[[Callable[[float], None]], RunService] | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI web dashboard application.
 
     Args:
         config: Optional dashboard configuration settings.
         run_service: Optional RunService instance for suite execution.
+        app_config: Optional already-resolved application configuration. When
+            provided it is injected into the default RunService so downstream
+            components never re-read and re-validate overridden environment
+            values.
 
     Returns:
         Configured FastAPI application instance.
     """
     cfg = config or DashboardConfig()
-    runner = run_service or RunService()
+    explicit_csrf_secret = os.getenv("APISCOPE_CSRF_SECRET")
+    if explicit_csrf_secret is None:
+        explicit_csrf_secret = cfg.csrf_secret
+    try:
+        csrf_secret = resolve_csrf_secret(explicit_csrf_secret)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    configured_password = os.getenv("APISCOPE_AUTH_PASSWORD")
+    if configured_password and not configured_password.strip():
+        raise ConfigurationError(
+            "APISCOPE_AUTH_PASSWORD cannot contain only whitespace."
+        )
+    if not configured_password:
+        if app_config is None:
+            raise ConfigurationError(
+                "APISCOPE_AUTH_PASSWORD is required when create_web_app() is called without resolved bind configuration."
+            )
+        bind_host = app_config.host
+        if not is_loopback_host(bind_host):
+            raise ConfigurationError(
+                "APISCOPE_AUTH_PASSWORD (minimum 16 characters) is required for non-loopback binds."
+            )
+        configured_password = secrets.token_urlsafe(24)
+        print(
+            f"ApiScope one-time dashboard password: {configured_password}",
+            file=sys.stderr,
+        )
+    if len(configured_password) < 16:
+        raise ConfigurationError(
+            "APISCOPE_AUTH_PASSWORD must be at least 16 characters."
+        )
+    password_salt, password_digest = hash_password(configured_password)
+    del configured_password
+    ttl_raw = os.getenv("APISCOPE_SESSION_TTL_SECONDS", "28800")
+    try:
+        session_ttl = int(ttl_raw)
+    except ValueError as exc:
+        raise ConfigurationError(
+            "APISCOPE_SESSION_TTL_SECONDS must be an integer from 300 to 86400."
+        ) from exc
+    if not 300 <= session_ttl <= 86400:
+        raise ConfigurationError(
+            "APISCOPE_SESSION_TTL_SECONDS must be an integer from 300 to 86400."
+        )
+    cookie_secure_raw = os.getenv("APISCOPE_COOKIE_SECURE", "false").strip().lower()
+    if cookie_secure_raw not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ConfigurationError(
+            "APISCOPE_COOKIE_SECURE must be one of true, false, 1, 0, yes, or no."
+        )
+    cookie_secure = cookie_secure_raw in {"true", "1", "yes"}
+    runner = run_service or RunService(config=app_config)
     jinja_env = create_jinja_environment()
+
+    def render_authenticated(
+        request: Request,
+        template_name: str,
+        context: dict[str, Any],
+        *,
+        status_code: int = status.HTTP_200_OK,
+    ) -> HTMLResponse:
+        session_hash = getattr(request.state, "session_hash", None)
+        if not isinstance(session_hash, str):
+            raise RuntimeError("Authenticated session hash is unavailable")
+        render_context = {
+            **context,
+            "csrf_token": generate_session_csrf_token(csrf_secret, session_hash),
+        }
+        rendered = jinja_env.get_template(template_name).render(**render_context)
+        return HTMLResponse(content=rendered, status_code=status_code)
+
+    def resolve_active_plan() -> tuple[Path, Any, PlanningApprovalService, str, dict]:
+        plan_path = resolve_planning_plan_path(
+            cfg.base_dir, cfg.output_dir, cfg.spec_path
+        )
+        if plan_path is None:
+            raise FileNotFoundError("No active plan")
+        safe_plan = plan_path.resolve()
+        safe_plan = validate_safe_path(safe_plan.parent, safe_plan.name)
+        plan = TestPlanningService().load_plan(safe_plan)
+        workspace_root = cfg.base_dir.resolve()
+        manager = DatabaseManager(cfg.db_path)
+        try:
+            repository = PlanningApprovalRepository(manager)
+            approval_service = PlanningApprovalService(repository, workspace_root)
+            expected_hash, _ = approval_service.fingerprint(plan)
+            states = approval_service.evaluate_plan(plan)
+        finally:
+            manager.close()
+        return safe_plan, plan, approval_service, expected_hash, states
+
+    async def parse_planning_decision(
+        request: Request, schema: type[PlanningDecisionRequest]
+    ) -> tuple[PlanningDecisionRequest, bool]:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0]
+        wants_html = (
+            "text/html" in request.headers.get("accept", "")
+            and content_type != "application/json"
+        )
+        if content_type == "application/json":
+            try:
+                payload = await request.json()
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=422, detail="Invalid request body"
+                ) from exc
+        else:
+            form = urllib.parse.parse_qs(
+                (await request.body()).decode("utf-8", errors="strict"),
+                keep_blank_values=True,
+            )
+            payload = {
+                key: values if key == "scenario_ids" else values[-1]
+                for key, values in form.items()
+            }
+            payload.pop("csrf_token", None)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Invalid planning decision")
+        return schema.model_validate(payload), wants_html
+
+    def effective_planning_data() -> dict[str, Any]:
+        plan_path = resolve_planning_plan_path(
+            cfg.base_dir, cfg.output_dir, cfg.spec_path
+        )
+        data = get_planning_data(cfg.base_dir, cfg.output_dir, cfg.spec_path)
+        if plan_path is None:
+            data.update(
+                storage_available=True,
+                expected_plan_hash="",
+                plan_ref="",
+                approvable_count=0,
+            )
+            return data
+        plan = TestPlanningService().load_plan(plan_path)
+        workspace_root = cfg.base_dir.resolve()
+        storage_available = True
+        try:
+            manager = DatabaseManager(cfg.db_path)
+            try:
+                repository = PlanningApprovalRepository(manager)
+                service = PlanningApprovalService(repository, workspace_root)
+                expected_hash, _ = service.fingerprint(plan)
+                states = service.evaluate_plan(plan)
+                records = repository.list_current_for_plan(plan.plan_id)
+            finally:
+                manager.close()
+        except (sqlite3.Error, OSError, MalformedApprovalRecordError):
+            storage_available = False
+            expected_hash = ""
+            records = []
+            states = {
+                scenario.scenario_id: "STORAGE_UNAVAILABLE"
+                for scenario in plan.scenarios
+                if scenario.origin.value == "AI_PROPOSED"
+            }
+        storage_available = storage_available and not any(
+            state == "STORAGE_UNAVAILABLE" for state in states.values()
+        )
+        raw = plan.to_dict()
+        current_records = {record.scenario_id: record for record in records}
+        scenarios = []
+        for scenario in plan.scenarios:
+            values = scenario.to_dict()
+            values.update(
+                name=scenario.title,
+                title=scenario.title,
+                status=states.get(scenario.scenario_id, scenario.approval_status.value),
+                oracle_provenance=(
+                    scenario.steps[0].oracle_type.value if scenario.steps else "UNKNOWN"
+                ),
+                fixtures=scenario.test_data_requirements,
+                approval_expires_at=(
+                    current_records[scenario.scenario_id].expires_at.isoformat()
+                    if scenario.scenario_id in current_records
+                    and current_records[scenario.scenario_id].expires_at
+                    else None
+                ),
+            )
+            scenarios.append(values)
+        approved_count = sum(s["status"] == "APPROVED" for s in scenarios)
+        proposed_count = sum(s["status"] != "APPROVED" for s in scenarios)
+        summary = {
+            "scenarios_by_origin": {"DETERMINISTIC": 0, "AI_PROPOSED": 0},
+            "scenarios_by_category": {},
+            "scenarios_by_priority": {},
+            **plan.summary,
+        }
+        data.update(
+            plan_id=plan.plan_id,
+            title=plan.title,
+            summary=summary,
+            scenarios=scenarios[:100],
+            total_scenarios=len(plan.scenarios),
+            approved_count=approved_count,
+            proposed_count=proposed_count,
+            expected_plan_hash=expected_hash,
+            plan_ref=plan_path.name,
+            storage_available=storage_available,
+            approvable_count=sum(
+                scenario["origin"] == "AI_PROPOSED"
+                and scenario["status"] not in {"APPROVED", "STORAGE_UNAVAILABLE"}
+                for scenario in scenarios
+            ),
+            raw_plan=raw,
+        )
+        return data
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """Initialize the configured SQLite database before serving requests."""
+        """Initialize persistence and the single-process SQLite job worker."""
+        _app.state.job_manager = None
+        _app.state.shutting_down = False
         try:
             initialize_database(cfg.db_path)
         except (sqlite3.Error, OSError) as exc:
@@ -203,7 +453,29 @@ def create_web_app(
                 "Database initialization failed (%s); starting in degraded mode",
                 type(exc).__name__,
             )
-        yield
+        else:
+            from apiscope.jobs.manager import JobManager
+
+            manager = JobManager(cfg, app_config, run_service_factory)
+            try:
+                manager.start()
+            except Exception as exc:
+                logger.warning(
+                    "Job manager startup failed (%s); starting in degraded mode",
+                    type(exc).__name__,
+                )
+            else:
+                _app.state.job_manager = manager
+        try:
+            yield
+        finally:
+            _app.state.shutting_down = True
+            manager = getattr(_app.state, "job_manager", None)
+            if manager is not None:
+                try:
+                    manager.stop(timeout=2.0)
+                finally:
+                    _app.state.job_manager = None
 
     app = FastAPI(
         title="ApiScope Dashboard",
@@ -211,6 +483,99 @@ def create_web_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+    app.include_router(create_jobs_router(cfg))
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_page(request: Request, next: str = "/") -> Response:
+        safe_next = _safe_next(next)
+        csrf_cookie, csrf_token = generate_login_csrf_tokens(
+            csrf_secret, request.cookies.get("apiscope_login_csrf")
+        )
+        response = HTMLResponse(
+            f'<html><body><h1>ApiScope Login</h1><form method="post" action="/login"><input type="hidden" name="csrf_token" value="{html.escape(csrf_token, quote=True)}"><input type="hidden" name="next" value="{html.escape(safe_next, quote=True)}"><label>Password <input type="password" name="password" required></label><button>Sign in</button></form></body></html>'
+        )
+        response.set_cookie(
+            "apiscope_login_csrf",
+            csrf_cookie,
+            httponly=True,
+            samesite="lax",
+            path="/login",
+            max_age=1800,
+            secure=cookie_secure,
+        )
+        return response
+
+    @app.post("/login")
+    async def login(request: Request) -> Response:
+        form = urllib.parse.parse_qs(
+            (await request.body()).decode("utf-8", errors="replace")
+        )
+        password = form.get("password", [""])[0]
+        if not verify_password(password, password_salt, password_digest):
+            return HTMLResponse(
+                "<html><body><p>Invalid username or password.</p><a href='/login'>Try again</a></body></html>",
+                status_code=401,
+            )
+        old = request.cookies.get(SESSION_COOKIE, "")
+        db = DatabaseManager(cfg.db_path)
+        try:
+            sessions = SessionRepository(db)
+            if old:
+                sessions.revoke(token_hash(old))
+            token = secrets.token_urlsafe(32)
+            created, expires = session_times(session_ttl)
+            sessions.create(token_hash(token), created, expires)
+        except (sqlite3.Error, OSError):
+            return JSONResponse(
+                status_code=503, content={"error": "Session storage unavailable"}
+            )
+        finally:
+            db.close()
+        response = RedirectResponse(
+            _safe_next(form.get("next", ["/"])[0]), status_code=303
+        )
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            max_age=session_ttl,
+            secure=cookie_secure,
+        )
+        response.delete_cookie(
+            "apiscope_login_csrf",
+            path="/login",
+            httponly=True,
+            samesite="lax",
+            secure=cookie_secure,
+        )
+        return response
+
+    @app.post("/logout")
+    def logout(request: Request) -> Response:
+        token = request.cookies.get(SESSION_COOKIE, "")
+        if token:
+            try:
+                db = DatabaseManager(cfg.db_path)
+                try:
+                    SessionRepository(db).revoke(token_hash(token))
+                finally:
+                    db.close()
+            except (sqlite3.Error, OSError):
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"error": "Session storage unavailable"},
+                )
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(
+            SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=cookie_secure,
+        )
+        return response
 
     def _get_db_and_repo() -> tuple[DatabaseManager, RunRepository]:
         db_mgr = DatabaseManager(cfg.db_path)
@@ -235,7 +600,7 @@ def create_web_app(
     # -------------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
-    def overview_page() -> HTMLResponse:
+    def overview_page(request: Request) -> HTMLResponse:
         """Render the landing overview dashboard with operation metrics and recent runs."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -250,17 +615,14 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        csrf_token = generate_csrf_token(cfg.csrf_secret)
-        template = jinja_env.get_template("overview.html")
-        rendered = template.render(
-            data=overview_data,
-            csrf_token=csrf_token,
-            active_tab="overview",
+        return render_authenticated(
+            request,
+            "overview.html",
+            {"data": overview_data, "active_tab": "overview"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/guided", response_class=HTMLResponse)
-    def guided_page() -> HTMLResponse:
+    def guided_page(request: Request) -> HTMLResponse:
         """Render the 11-stage guided workflow visualizer and configuration panel."""
         guided_data = get_guided_data(
             cfg_base_dir=cfg.base_dir,
@@ -269,14 +631,11 @@ def create_web_app(
             target_origin=cfg.target_origin,
             environment_name=cfg.environment_name,
         )
-        csrf_token = generate_csrf_token(cfg.csrf_secret)
-        template = jinja_env.get_template("guided.html")
-        rendered = template.render(
-            data=guided_data,
-            csrf_token=csrf_token,
-            active_tab="guided",
+        return render_authenticated(
+            request,
+            "guided.html",
+            {"data": guided_data, "active_tab": "guided"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.post("/api/guided/run")
     async def run_guided_api(request: Request) -> Response:
@@ -295,19 +654,45 @@ def create_web_app(
             parsed = urllib.parse.parse_qs(raw_body)
             body = {k: v[0] if v else "" for k, v in parsed.items()}
 
-        # 1. CSRF Verification
-        token = (
-            body.get("csrf_token")
-            or request.headers.get("x-csrf-token")
-            or request.headers.get("X-CSRF-Token")
-        )
-        if not verify_csrf_token(str(token) if token else None, cfg.csrf_secret):
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"error": "Invalid or missing CSRF token"},
+        allowed_fields = {
+            "spec_path",
+            "repo_path",
+            "target_origin",
+            "environment_name",
+            "allow_mutation",
+            "confirm_isolated_env",
+            # URL-encoded dashboard forms include their middleware-verified token.
+            "csrf_token",
+        }
+        if not isinstance(body, dict) or body.keys() - allowed_fields:
+            return JSONResponse(status_code=422, content={"error": "Invalid request"})
+        if any(
+            field in body and not isinstance(body[field], str)
+            for field in (
+                "spec_path",
+                "repo_path",
+                "target_origin",
+                "environment_name",
+                "csrf_token",
             )
+        ):
+            return JSONResponse(status_code=422, content={"error": "Invalid request"})
 
-        # 2. Extract and validate parameters
+        def parse_checkbox(field: str) -> bool:
+            value = body.get(field, False)
+            if type(value) is bool:
+                return value
+            if value in ("true", "false"):
+                return value == "true"
+            raise ValueError(f"Invalid {field}")
+
+        try:
+            allow_mutation = parse_checkbox("allow_mutation")
+            confirm_isolated_env = parse_checkbox("confirm_isolated_env")
+        except ValueError:
+            return JSONResponse(status_code=422, content={"error": "Invalid request"})
+
+        # Extract and validate parameters after centralized authentication/CSRF checks.
         spec_path = body.get("spec_path") or (
             str(cfg.spec_path) if cfg.spec_path else None
         )
@@ -345,20 +730,18 @@ def create_web_app(
             body.get("environment_name") or cfg.environment_name or "test"
         )
 
-        allow_mutation = bool(
-            body.get("allow_mutation") in (True, "true", "True", "1", "on")
-        )
-        confirm_isolated_env = bool(
-            body.get("confirm_isolated_env") in (True, "true", "True", "1", "on")
-        )
-
-        # 3. Execution Safety Policy Gate
-        if allow_mutation and not confirm_isolated_env:
+        try:
+            execution_policy = authorize_execution_policy(
+                server_allow_mutation=cfg.allow_mutation,
+                request_allow_mutation=allow_mutation,
+                confirm_isolated_env=confirm_isolated_env,
+                environment_name=environment_name,
+                environment_is_production=False,
+            )
+        except ExecutionSafetyError:
             return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "error": "Mutating operations strictly require confirmed isolated environment (--confirm-isolated-env)"
-                },
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "Mutation not authorized"},
             )
 
         options = GuidedWorkflowOptions(
@@ -369,9 +752,11 @@ def create_web_app(
             environment_name=environment_name,
             is_isolated_env=confirm_isolated_env,
             confirm_isolated_env=confirm_isolated_env,
-            allow_mutation=allow_mutation,
+            allow_mutation=execution_policy.allow_mutations,
             execute=False,  # Default to safe offline preview
             preview_only=True,
+            approval_db_path=cfg.db_path,
+            approval_workspace_root=cfg.base_dir,
         )
 
         try:
@@ -397,77 +782,206 @@ def create_web_app(
         )
 
     @app.get("/intelligence", response_class=HTMLResponse)
-    def intelligence_page() -> HTMLResponse:
+    def intelligence_page(request: Request) -> HTMLResponse:
         """Render discovered project modules, domain entities, and endpoint inventory."""
         intel_data = get_intelligence_data(
             cfg_base_dir=cfg.base_dir,
             cfg_output_dir=cfg.output_dir,
             cfg_spec_path=cfg.spec_path,
         )
-        template = jinja_env.get_template("intelligence.html")
-        rendered = template.render(
-            data=intel_data,
-            active_tab="intelligence",
+        return render_authenticated(
+            request,
+            "intelligence.html",
+            {"data": intel_data, "active_tab": "intelligence"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/planning", response_class=HTMLResponse)
-    def planning_page() -> HTMLResponse:
+    def planning_page(request: Request) -> HTMLResponse:
         """Render planned test scenarios, oracle provenance, and human review status."""
-        plan_data = get_planning_data(
-            cfg_base_dir=cfg.base_dir,
-            cfg_output_dir=cfg.output_dir,
-            cfg_spec_path=cfg.spec_path,
+        try:
+            plan_data = effective_planning_data()
+        except (
+            OSError,
+            DefinitionError,
+            PathTraversalError,
+            ApprovalError,
+            json.JSONDecodeError,
+        ):
+            plan_data = get_planning_data(cfg.base_dir, cfg.output_dir, cfg.spec_path)
+            plan_data.update(
+                storage_available=False,
+                expected_plan_hash="",
+                approvable_count=0,
+                scenarios=[
+                    {**scenario, "status": "STORAGE_UNAVAILABLE"}
+                    if scenario.get("origin") == "AI_PROPOSED"
+                    else scenario
+                    for scenario in plan_data.get("scenarios", [])
+                ],
+            )
+        return render_authenticated(
+            request,
+            "planning.html",
+            {"data": plan_data, "active_tab": "planning"},
         )
-        csrf_token = generate_csrf_token(cfg.csrf_secret)
-        template = jinja_env.get_template("planning.html")
-        rendered = template.render(
-            data=plan_data,
-            csrf_token=csrf_token,
-            active_tab="planning",
-        )
-        return HTMLResponse(content=rendered)
 
     @app.post("/api/planning/approve")
     async def approve_planning_api(request: Request) -> Response:
-        """Approve proposed test scenarios with CSRF verification."""
-        content_type = request.headers.get("content-type", "")
-        if "application/json" in content_type:
-            try:
-                body = await request.json()
-            except Exception:
-                body = {}
-        else:
-            raw_body = (await request.body()).decode("utf-8", errors="replace")
-            parsed = urllib.parse.parse_qs(raw_body)
-            body = {k: v[0] if v else "" for k, v in parsed.items()}
-
-        token = (
-            body.get("csrf_token")
-            or request.headers.get("x-csrf-token")
-            or request.headers.get("X-CSRF-Token")
-        )
-        if not verify_csrf_token(str(token) if token else None, cfg.csrf_secret):
+        try:
+            payload, wants_html = await parse_planning_decision(
+                request, PlanningApprovalRequest
+            )
+            plan_path, plan, approval_service, expected, states = resolve_active_plan()
+            scenario_origins = {
+                scenario.scenario_id: scenario.origin.value
+                for scenario in plan.scenarios
+            }
+            if any(
+                scenario_origins.get(scenario_id) != "AI_PROPOSED"
+                for scenario_id in payload.scenario_ids
+            ):
+                raise ApprovalError("Only AI-proposed scenarios can be approved")
+            if "STORAGE_UNAVAILABLE" in states.values():
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "Planning approval storage unavailable"},
+                )
+            if not secrets.compare_digest(payload.expected_plan_hash, expected):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "Plan changed; reload before deciding"},
+                )
+            session_hash = getattr(request.state, "session_hash", None)
+            records = approval_service.approve_scenarios(
+                plan,
+                plan_path.name,
+                payload.scenario_ids,
+                payload.expected_plan_hash,
+                session_hash,
+                ttl_days=payload.ttl_days,
+                reason=payload.reason,
+            )
+            if wants_html:
+                return RedirectResponse("/planning", status_code=303)
             return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"error": "Invalid or missing CSRF token"},
+                content={
+                    "status": "success",
+                    "decision": "APPROVED",
+                    "approval_ids": [r.approval_id for r in records],
+                }
+            )
+        except ValidationError:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "Invalid planning decision"},
+            )
+        except UnicodeDecodeError:
+            return JSONResponse(
+                status_code=422, content={"error": "Invalid request body"}
+            )
+        except json.JSONDecodeError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "No active plan"})
+        except StalePlanError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        except PathTraversalError:
+            return JSONResponse(
+                status_code=400, content={"error": "Plan or contract path is unsafe"}
+            )
+        except ApprovalError as exc:
+            return JSONResponse(status_code=422, content={"error": str(exc)})
+        except DefinitionError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except (ApprovalStorageError, sqlite3.Error, OSError):
+            return JSONResponse(
+                status_code=503,
+                content={"error": "Planning approval storage unavailable"},
             )
 
-        if (
-            "text/html" in request.headers.get("accept", "")
-            and "application/json" not in content_type
-        ):
-            return RedirectResponse(
-                url="/planning", status_code=status.HTTP_303_SEE_OTHER
+    @app.post("/api/planning/revoke")
+    async def revoke_planning_api(request: Request) -> Response:
+        try:
+            payload, wants_html = await parse_planning_decision(
+                request, PlanningRevocationRequest
             )
-
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={"status": "success", "message": "Scenarios approved"},
-        )
+            plan_path, plan, approval_service, expected, states = resolve_active_plan()
+            scenario_origins = {
+                scenario.scenario_id: scenario.origin.value
+                for scenario in plan.scenarios
+            }
+            if any(
+                scenario_origins.get(scenario_id) != "AI_PROPOSED"
+                for scenario_id in payload.scenario_ids
+            ):
+                raise ApprovalError("Only AI-proposed scenarios can be revoked")
+            if "STORAGE_UNAVAILABLE" in states.values():
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "Planning approval storage unavailable"},
+                )
+            if not secrets.compare_digest(payload.expected_plan_hash, expected):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "Plan changed; reload before deciding"},
+                )
+            session_hash = getattr(request.state, "session_hash", None)
+            records = approval_service.revoke_scenarios(
+                plan,
+                plan_path.name,
+                payload.scenario_ids,
+                payload.expected_plan_hash,
+                session_hash,
+                reason=payload.reason,
+            )
+            if wants_html:
+                return RedirectResponse("/planning", status_code=303)
+            return JSONResponse(
+                content={
+                    "status": "success",
+                    "decision": "REVOKED",
+                    "approval_ids": [r.approval_id for r in records],
+                }
+            )
+        except ValidationError:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "Invalid planning decision"},
+            )
+        except UnicodeDecodeError:
+            return JSONResponse(
+                status_code=422, content={"error": "Invalid request body"}
+            )
+        except json.JSONDecodeError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "No active plan"})
+        except StalePlanError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        except PathTraversalError:
+            return JSONResponse(
+                status_code=400, content={"error": "Plan or contract path is unsafe"}
+            )
+        except ApprovalError as exc:
+            return JSONResponse(status_code=422, content={"error": str(exc)})
+        except DefinitionError:
+            return JSONResponse(
+                status_code=400, content={"error": "Active plan is invalid"}
+            )
+        except (ApprovalStorageError, sqlite3.Error, OSError):
+            return JSONResponse(
+                status_code=503,
+                content={"error": "Planning approval storage unavailable"},
+            )
 
     @app.get("/execution", response_class=HTMLResponse)
-    def execution_page(run_id: str | None = None) -> HTMLResponse:
+    def execution_page(request: Request, run_id: str | None = None) -> HTMLResponse:
         """Render execution preview, read-only vs mutating status, and test case results."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -481,15 +995,14 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        template = jinja_env.get_template("execution.html")
-        rendered = template.render(
-            data=exec_data,
-            active_tab="execution",
+        return render_authenticated(
+            request,
+            "execution.html",
+            {"data": exec_data, "active_tab": "execution"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/trust", response_class=HTMLResponse)
-    def trust_page() -> HTMLResponse:
+    def trust_page(request: Request) -> HTMLResponse:
         """Render 11 defensible diagnostic categories, verified observations, and gaps."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -503,12 +1016,11 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        template = jinja_env.get_template("trust.html")
-        rendered = template.render(
-            data=trust_data,
-            active_tab="trust",
+        return render_authenticated(
+            request,
+            "trust.html",
+            {"data": trust_data, "active_tab": "trust"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/artifacts/{filename:path}")
     def get_artifact_file(filename: str) -> Response:
@@ -523,10 +1035,8 @@ def create_web_app(
 
         search_dirs = [
             cfg.output_dir,
-            cfg.base_dir / "stockpile_tests",
             cfg.base_dir / ".apiscope",
             cfg.base_dir / ".apiscope" / "reports",
-            cfg.base_dir,
         ]
         target_file = find_artifact_path(filename, search_dirs)
         if target_file is None or not target_file.is_file():
@@ -554,7 +1064,7 @@ def create_web_app(
         return Response(content=content, media_type=media_type, headers=headers)
 
     @app.get("/runs", response_class=HTMLResponse)
-    def runs_page(module: str | None = None) -> HTMLResponse:
+    def runs_page(request: Request, module: str | None = None) -> HTMLResponse:
         """Render the test execution runs history and trends overview page."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -563,19 +1073,20 @@ def create_web_app(
         finally:
             db_mgr.close()
 
-        template = jinja_env.get_template("runs.html")
-        rendered = template.render(
-            runs=runs,
-            total_runs=len(runs),
-            latest_run=runs[0] if runs else None,
-            trends=trends,
-            trends_json=json.dumps(trends.to_dict()) if trends else "{}",
-            active_tab="runs",
+        return render_authenticated(
+            request,
+            "runs.html",
+            {
+                "runs": runs,
+                "total_runs": len(runs),
+                "latest_run": runs[0] if runs else None,
+                "trends": trends,
+                "active_tab": "runs",
+            },
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
-    def run_detail_page(run_id: str) -> HTMLResponse:
+    def run_detail_page(request: Request, run_id: str) -> HTMLResponse:
         """Render detailed execution breakdown and diagnostics for a specific run."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -584,23 +1095,23 @@ def create_web_app(
             db_mgr.close()
 
         if run_result is None:
-            err_tpl = jinja_env.get_template("error.html")
-            err_content = err_tpl.render(
-                status_code=404,
-                error_title="Run Not Found",
-                error_message=f"Run ID '{run_id}' not found in database.",
-                active_tab="runs",
-            )
-            return HTMLResponse(
-                content=err_content, status_code=status.HTTP_404_NOT_FOUND
+            return render_authenticated(
+                request,
+                "error.html",
+                {
+                    "status_code": 404,
+                    "error_title": "Run Not Found",
+                    "error_message": f"Run ID '{run_id}' not found in database.",
+                    "active_tab": "runs",
+                },
+                status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        template = jinja_env.get_template("run_detail.html")
-        rendered = template.render(
-            run=run_result,
-            active_tab="runs",
+        return render_authenticated(
+            request,
+            "run_detail.html",
+            {"run": run_result, "active_tab": "runs"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/runs/{run_id}/download")
     def download_report(
@@ -649,6 +1160,7 @@ def create_web_app(
 
     @app.get("/health", response_class=HTMLResponse)
     def health_page(
+        request: Request,
         module: str | None = None,
         run_id: str | None = None,
     ) -> HTMLResponse:
@@ -660,9 +1172,9 @@ def create_web_app(
             db_mgr.close()
 
         if run_result is None:
-            template = jinja_env.get_template("health.html")
-            rendered = template.render(reports=[], active_tab="health")
-            return HTMLResponse(content=rendered)
+            return render_authenticated(
+                request, "health.html", {"reports": [], "active_tab": "health"}
+            )
 
         openapi_spec: OpenAPISpec | None = None
         if cfg.spec_path is not None and cfg.spec_path.exists():
@@ -757,15 +1269,14 @@ def create_web_app(
                 silent_signals=silent_signals,
             )
 
-        template = jinja_env.get_template("health.html")
-        rendered = template.render(
-            reports=reports,
-            active_tab="health",
+        return render_authenticated(
+            request,
+            "health.html",
+            {"reports": reports, "active_tab": "health"},
         )
-        return HTMLResponse(content=rendered)
 
     @app.get("/zombies", response_class=HTMLResponse)
-    def zombies_page() -> HTMLResponse:
+    def zombies_page(request: Request) -> HTMLResponse:
         """Render zombie endpoints breakdown (M9) and silent failure signals (M10)."""
         db_mgr, repo = _get_db_and_repo()
         try:
@@ -818,13 +1329,15 @@ def create_web_app(
             except Exception:
                 silent_report = None
 
-        template = jinja_env.get_template("zombies.html")
-        rendered = template.render(
-            zombie_report=zombie_report,
-            silent_report=silent_report,
-            active_tab="zombies",
+        return render_authenticated(
+            request,
+            "zombies.html",
+            {
+                "zombie_report": zombie_report,
+                "silent_report": silent_report,
+                "active_tab": "zombies",
+            },
         )
-        return HTMLResponse(content=rendered)
 
     # -------------------------------------------------------------------------
     # REST API Endpoints
@@ -860,10 +1373,22 @@ def create_web_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 content={"error": redact_sensitive_text(str(err))},
             )
-        except Exception as err:
+
+        environment_name = environment.name if environment else cfg.environment_name
+        try:
+            execution_policy = authorize_execution_policy(
+                server_allow_mutation=cfg.allow_mutation,
+                request_allow_mutation=payload.allow_mutation,
+                confirm_isolated_env=payload.confirm_isolated_env,
+                environment_name=environment_name,
+                environment_is_production=(
+                    environment.is_production if environment else False
+                ),
+            )
+        except ExecutionSafetyError:
             return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"error": redact_sensitive_text(str(err))},
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "Mutation not authorized"},
             )
 
         # 3. Execute collection
@@ -875,7 +1400,7 @@ def create_web_app(
                 tags=payload.tags,
                 data_file=payload.data_file,
                 base_dir=cfg.base_dir,
-                allow_mutation=payload.allow_mutation,
+                safety_policy=execution_policy,
             )
         except ApiScopeError as err:
             return JSONResponse(
@@ -1114,4 +1639,11 @@ def create_web_app(
                 content={"error": redact_sensitive_text(str(exc))},
             )
 
+    app.add_middleware(
+        CsrfAuthMiddleware,
+        db_path=str(cfg.db_path),
+        csrf_secret=csrf_secret,
+        session_ttl=session_ttl,
+        cookie_secure=cookie_secure,
+    )
     return app

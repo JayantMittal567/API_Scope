@@ -13,8 +13,10 @@ Verifies:
 
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from click.utils import strip_ansi
@@ -26,8 +28,11 @@ from apiscope.cli.main import (
     EXIT_WARNINGS_STRICT,
     app,
 )
+from apiscope.data.connection import DatabaseManager
+from apiscope.data.repositories import PlanningApprovalRepository
 
 runner = CliRunner()
+cli_main = importlib.import_module("apiscope.cli.main")
 
 
 def _create_minimal_spec(path: Path, with_mutations: bool = False) -> Path:
@@ -147,6 +152,47 @@ def test_cli_guided_preview_only_offline(tmp_path: Path) -> None:
 
         assert (out_dir / "workflow_manifest.json").is_file()
         assert (out_dir / "execution_preview.json").is_file()
+
+
+def test_cli_guided_uses_resolved_default_approval_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("APISCOPE_DB_PATH", raising=False)
+    spec_path = _create_minimal_spec(tmp_path / "specs")
+    default_db = tmp_path / ".apiscope" / "history.db"
+    with DatabaseManager(default_db) as manager:
+        PlanningApprovalRepository(manager)
+
+    captured = {}
+
+    def capture_options(_self, options):
+        captured["options"] = options
+        return SimpleNamespace(is_success=True, exit_code=0)
+
+    monkeypatch.setattr(
+        cli_main.GuidedWorkflowService,
+        "run_guided_workflow",
+        capture_options,
+    )
+    monkeypatch.setattr(
+        cli_main, "_print_guided_workflow_summary", lambda _result: None
+    )
+    result = runner.invoke(
+        app,
+        [
+            "guided",
+            "--spec",
+            str(spec_path),
+            "--output-dir",
+            str(tmp_path / "output"),
+            "--preview-only",
+        ],
+    )
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert captured["options"].approval_db_path == default_db.resolve()
+    assert captured["options"].approval_workspace_root == tmp_path.resolve()
 
 
 def test_cli_analyze_project_alias(tmp_path: Path) -> None:

@@ -2,10 +2,16 @@
 
 import io
 import logging
+from pathlib import Path
 
 import pytest
 
-from apiscope.core.config import AppConfig, get_config, load_config
+from apiscope.core.config import (
+    AppConfig,
+    get_config,
+    load_config,
+    resolve_serve_settings,
+)
 from apiscope.core.contracts import (
     AssertionEngineProtocol,
     ExtractorProtocol,
@@ -449,6 +455,81 @@ class TestConfigurationManagement:
         monkeypatch.setenv("APISCOPE_DB_PATH", "   ")
         with pytest.raises(ConfigurationError):
             load_config()
+
+    def test_configuration_host_and_port_defaults(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify dashboard bind defaults apply when no environment is set."""
+        monkeypatch.delenv("APISCOPE_HOST", raising=False)
+        monkeypatch.delenv("APISCOPE_PORT", raising=False)
+
+        cfg = load_config(overrides={})
+        assert cfg.host == "127.0.0.1"
+        assert cfg.port == 8080
+
+    def test_configuration_reads_host_port_and_db_from_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify APISCOPE_HOST, APISCOPE_PORT and APISCOPE_DB_PATH are consumed."""
+        monkeypatch.setenv("APISCOPE_HOST", "0.0.0.0")
+        monkeypatch.setenv("APISCOPE_PORT", "9001")
+        monkeypatch.setenv("APISCOPE_DB_PATH", "env_store.db")
+
+        cfg = load_config()
+        assert cfg.host == "0.0.0.0"
+        assert cfg.port == 9001
+        assert cfg.db_path == "env_store.db"
+
+    def test_configuration_invalid_port_fails_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify out-of-range and non-numeric ports raise a clear error."""
+        for raw in ("not_a_port", "0", "-1", "65536"):
+            monkeypatch.setenv("APISCOPE_PORT", raw)
+            with pytest.raises(ConfigurationError) as exc_info:
+                load_config()
+            assert "APISCOPE_PORT" in str(exc_info.value)
+
+    def test_configuration_empty_host_fails_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a blank host is rejected instead of silently defaulting."""
+        monkeypatch.setenv("APISCOPE_HOST", "   ")
+        with pytest.raises(ConfigurationError):
+            load_config()
+
+    def test_resolve_serve_settings_precedence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify explicit CLI > environment > application default for serve."""
+        monkeypatch.delenv("APISCOPE_HOST", raising=False)
+        monkeypatch.delenv("APISCOPE_PORT", raising=False)
+        monkeypatch.delenv("APISCOPE_DB_PATH", raising=False)
+
+        host, port, db = resolve_serve_settings()
+        assert (host, port) == ("127.0.0.1", 8080)
+        assert db == Path(".apiscope/history.db")
+
+        monkeypatch.setenv("APISCOPE_HOST", "0.0.0.0")
+        monkeypatch.setenv("APISCOPE_PORT", "9100")
+        monkeypatch.setenv("APISCOPE_DB_PATH", "env/history.db")
+
+        host, port, db = resolve_serve_settings()
+        assert (host, port) == ("0.0.0.0", 9100)
+        assert db == Path("env/history.db")
+
+        host, port, db = resolve_serve_settings(
+            "127.0.0.1", 8000, Path("/app/.apiscope/history.db")
+        )
+        assert (host, port) == ("127.0.0.1", 8000)
+        assert db == Path("/app/.apiscope/history.db")
+
+        # An overridden environment value is never read or validated
+        monkeypatch.setenv("APISCOPE_PORT", "99999")
+        _, port, _ = resolve_serve_settings("127.0.0.1", 8000)
+        assert port == 8000
+        with pytest.raises(ConfigurationError):
+            resolve_serve_settings()
 
 
 class TestLoggingInitialization:

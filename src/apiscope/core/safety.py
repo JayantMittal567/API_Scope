@@ -68,6 +68,41 @@ class ExecutionMode(StrEnum):
     PERMIT_ALL = "PERMIT_ALL"
 
 
+def authorize_execution_policy(
+    *,
+    server_allow_mutation: bool,
+    request_allow_mutation: bool,
+    confirm_isolated_env: bool,
+    environment_name: str,
+    environment_is_production: bool,
+) -> ExecutionSafetyPolicy:
+    """Build a web execution policy within a server-controlled permission ceiling."""
+    flags = (
+        server_allow_mutation,
+        request_allow_mutation,
+        confirm_isolated_env,
+        environment_is_production,
+    )
+    if any(type(value) is not bool for value in flags):
+        raise ExecutionSafetyError("Invalid execution authorization request")
+    if not isinstance(environment_name, str) or not environment_name.strip():
+        raise ExecutionSafetyError("Invalid execution environment")
+    if not request_allow_mutation:
+        return ExecutionSafetyPolicy.read_only()
+    if (
+        not server_allow_mutation
+        or not confirm_isolated_env
+        or environment_is_production
+        or environment_name.strip().lower() in PRODUCTION_ENVIRONMENTS
+    ):
+        raise ExecutionSafetyError("Outbound mutations are not authorized")
+    return ExecutionSafetyPolicy(
+        mode=ExecutionMode.PERMIT_MUTATIONS,
+        allow_mutations=True,
+        allow_destructive=False,
+    )
+
+
 @dataclass(frozen=True)
 class PolicyEvaluationResult:
     """Outcome of an execution safety policy evaluation."""
@@ -125,7 +160,7 @@ class ExecutionSafetyPolicy:
         self,
         mode: ExecutionMode | str = ExecutionMode.READ_ONLY,
         allow_mutations: bool = False,
-        allow_destructive: bool = False,
+        allow_destructive: bool | None = None,
         allowed_environments: Sequence[str] | set[str] | frozenset[str] | None = None,
         blocked_environments: Sequence[str] | set[str] | frozenset[str] | None = None,
         endpoint_overrides: dict[str, OperationRisk | str] | None = None,
@@ -148,8 +183,8 @@ class ExecutionSafetyPolicy:
         )
         self.allow_destructive = (
             allow_destructive
-            or (mode == ExecutionMode.PERMIT_ALL)
-            or self.allow_mutations
+            if allow_destructive is not None
+            else (mode == ExecutionMode.PERMIT_ALL or self.allow_mutations)
         )
 
         self.allowed_environments = frozenset(
@@ -333,9 +368,7 @@ class ExecutionSafetyPolicy:
                 )
 
         # 4. Check for mutation authorization
-        if risk == OperationRisk.DESTRUCTIVE and (
-            not self.allow_destructive and not self.allow_mutations
-        ):
+        if risk == OperationRisk.DESTRUCTIVE and not self.allow_destructive:
             return PolicyEvaluationResult(
                 permitted=False,
                 risk=risk,

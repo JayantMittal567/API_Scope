@@ -12,7 +12,6 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from sample_app.app import create_sample_app, reset_state
 from typer.testing import CliRunner
 
@@ -28,6 +27,7 @@ from apiscope.generators.ai_generator import (
     ProfileDrivenSynthesisProvider,
 )
 from apiscope.web import DashboardConfig, create_web_app
+from tests.conftest import AuthenticatedTestClient as TestClient
 
 runner = CliRunner()
 
