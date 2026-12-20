@@ -19,6 +19,7 @@ from typing import Any
 from apiscope.core.assertions.engine import AssertionEngine
 from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.exceptions import ExecutionSafetyError
+from apiscope.core.logging_config import is_sensitive_header_name
 from apiscope.core.models import (
     ApiKeyAuth,
     BasicAuth,
@@ -43,6 +44,11 @@ MAX_HEADER_COUNT = 100
 MAX_HEADER_BYTES = 32768
 MAX_JSON_WORK = 400
 MAX_CAMPAIGN_SECONDS = 60.0
+MAX_REQUEST_BODY_BYTES = 65536
+MAX_REQUEST_HEADER_COUNT = 100
+MAX_REQUEST_HEADER_BYTES = 32768
+MAX_URL_PARAMS_BYTES = 65536
+MAX_RETAINED_CAPTURE_BYTES = 16 * 1024 * 1024
 _monotonic = time.monotonic
 
 
@@ -68,6 +74,162 @@ class ReplayExchange:
     request: HttpRequest = field(repr=False, compare=False)
     response: HttpResponse = field(repr=False, compare=False)
     generated_correlation_id: bool = False
+
+
+class CaptureLimitError(ValueError):
+    """A live request/response cannot be safely retained for offline replay."""
+
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+
+
+@dataclass(frozen=True, repr=False)
+class _PendingCapture:
+    test_name: str
+    module: str
+    row_index: int | None
+    request: HttpRequest = field(repr=False)
+    request_bytes: int
+    generated_correlation_id: bool
+
+
+class ReplayCapture:
+    """Bounded transient observer for completed RunService executor calls."""
+
+    def __init__(self) -> None:
+        self.exchanges: list[ReplayExchange] = []
+        self.retained_bytes = 0
+
+    @staticmethod
+    def _request_size(request: HttpRequest) -> int:
+        header_size = sum(
+            len(name.encode("utf-8")) + len(value.encode("utf-8"))
+            for name, value in request.headers.items()
+        )
+        if (
+            len(request.headers) > MAX_REQUEST_HEADER_COUNT
+            or header_size > MAX_REQUEST_HEADER_BYTES
+        ):
+            raise CaptureLimitError("capture_request_headers_limit")
+        try:
+            url_params = json.dumps(
+                [request.url, request.params],
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+            if isinstance(request.body, (bytes, bytearray)):
+                body_size = len(request.body)
+            else:
+                body_size = len(
+                    json.dumps(
+                        request.body,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                )
+            auth = request.auth
+            if isinstance(auth, BearerAuth):
+                auth_data = ["bearer", auth.token]
+            elif isinstance(auth, BasicAuth):
+                auth_data = ["basic", auth.username, auth.password]
+            elif isinstance(auth, ApiKeyAuth):
+                auth_data = ["api_key", auth.name, auth.location.value, auth.value]
+            elif auth is None:
+                auth_data = None
+            else:
+                raise CaptureLimitError("capture_request_auth_unsupported")
+            auth_size = len(
+                json.dumps(
+                    auth_data,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+            )
+        except CaptureLimitError:
+            raise
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise CaptureLimitError("capture_request_representation_invalid") from exc
+        if body_size > MAX_REQUEST_BODY_BYTES:
+            raise CaptureLimitError("capture_request_body_limit")
+        if len(url_params) > MAX_URL_PARAMS_BYTES:
+            raise CaptureLimitError("capture_request_url_params_limit")
+        return header_size + body_size + len(url_params) + auth_size
+
+    @staticmethod
+    def _response_size(response: HttpResponse) -> int:
+        header_size = sum(
+            len(name.encode("utf-8")) + len(value.encode("utf-8"))
+            for name, value in response.headers.items()
+        )
+        if len(response.headers) > MAX_HEADER_COUNT or header_size > MAX_HEADER_BYTES:
+            raise CaptureLimitError("capture_response_headers_limit")
+        body_size = len(response.body.encode("utf-8"))
+        if body_size > MAX_RESPONSE_BYTES:
+            raise CaptureLimitError("capture_response_body_limit")
+        return header_size + body_size
+
+    def before_dispatch(
+        self,
+        *,
+        test_name: str,
+        module: str,
+        row_index: int | None,
+        request: HttpRequest,
+        generated_correlation_id: bool,
+    ) -> _PendingCapture:
+        if len(self.exchanges) >= MAX_CAPTURE_COUNT:
+            raise CaptureLimitError("capture_count_limit")
+        request_bytes = self._request_size(request)
+        if self.retained_bytes + request_bytes > MAX_RETAINED_CAPTURE_BYTES:
+            raise CaptureLimitError("capture_total_bytes_limit")
+        snapshot = copy.deepcopy(request)
+        self.retained_bytes += request_bytes
+        return _PendingCapture(
+            test_name,
+            module,
+            row_index,
+            snapshot,
+            request_bytes,
+            generated_correlation_id,
+        )
+
+    def after_response(self, pending: _PendingCapture, response: HttpResponse) -> None:
+        try:
+            response_bytes = self._response_size(response)
+        except CaptureLimitError:
+            self.retained_bytes -= pending.request_bytes
+            raise
+        if self.retained_bytes + response_bytes > MAX_RETAINED_CAPTURE_BYTES:
+            self.retained_bytes -= pending.request_bytes
+            raise CaptureLimitError("capture_total_bytes_limit")
+        response_snapshot = copy.deepcopy(response)
+        self.retained_bytes += response_bytes
+        self.exchanges.append(
+            ReplayExchange(
+                pending.test_name,
+                pending.module,
+                pending.row_index,
+                len(self.exchanges),
+                pending.request,
+                response_snapshot,
+                pending.generated_correlation_id,
+            )
+        )
+
+    def discard(self, pending: _PendingCapture | None) -> None:
+        if pending is not None:
+            self.retained_bytes -= pending.request_bytes
+
+    def clear(self) -> None:
+        self.exchanges.clear()
+        self.retained_bytes = 0
+
+    def __repr__(self) -> str:
+        return f"ReplayCapture(exchange_count={len(self.exchanges)})"
 
 
 @dataclass(frozen=True)
@@ -484,6 +646,12 @@ def generate_candidates(
         if should_stop is not None and should_stop():
             raise JobCanceledError("Mutation generation canceled")
         response = exchange.response
+        auth = exchange.request.auth
+        custom_api_key_name = (
+            auth.name
+            if isinstance(auth, ApiKeyAuth) and auth.location.value == "header"
+            else None
+        )
         header_bytes = sum(
             len(str(key).encode("utf-8")) + len(str(value).encode("utf-8"))
             for key, value in response.headers.items()
@@ -498,7 +666,11 @@ def generate_candidates(
             )
             continue
 
-        def specs(response=response, target_index=target_index):
+        def specs(
+            response=response,
+            target_index=target_index,
+            custom_api_key_name=custom_api_key_name,
+        ):
             nonlocal omitted
             for status in (400, 404, 500, 204):
                 if status == response.status_code:
@@ -619,15 +791,8 @@ def generate_candidates(
                 if should_stop is not None and should_stop():
                     raise JobCanceledError("Mutation generation canceled")
                 lower_name = name.lower()
-                if lower_name in excluded_headers or any(
-                    sensitive in lower_name
-                    for sensitive in (
-                        "token",
-                        "secret",
-                        "password",
-                        "credential",
-                        "session",
-                    )
+                if lower_name in excluded_headers or is_sensitive_header_name(
+                    name, custom_api_key_name
                 ):
                     continue
                 headers = dict(response.headers)
@@ -931,12 +1096,17 @@ def run_mutation_campaign(
     environment: Environment | None = None,
     data_rows: list[dict[str, Any]] | None = None,
     timeout_seconds: float = MAX_CAMPAIGN_SECONDS,
+    deadline_at: float | None = None,
+    on_qualified: Callable[[], None] | None = None,
+    on_candidates_discovered: Callable[[int], None] | None = None,
+    on_candidate_processed: Callable[[], None] | None = None,
 ) -> MutationReport:
     started = _monotonic()
     if (
         type(timeout_seconds) not in (int, float)
-        or not math.isfinite(timeout_seconds)
+        or (isinstance(timeout_seconds, float) and not math.isfinite(timeout_seconds))
         or timeout_seconds <= 0
+        or timeout_seconds > MAX_CAMPAIGN_SECONDS
     ):
         raise ValueError("timeout_seconds must be a positive finite number")
     if type(max_candidates) is not int or not 0 <= max_candidates <= MAX_CANDIDATES:
@@ -985,7 +1155,9 @@ def run_mutation_campaign(
         if should_abort is not None and should_abort():
             sticky_cancel = True
             return "canceled"
-        if _monotonic() - started >= timeout_seconds:
+        if _monotonic() - started >= timeout_seconds or (
+            deadline_at is not None and _monotonic() >= deadline_at
+        ):
             timed_out = True
             return "timed_out"
         return None
@@ -1052,6 +1224,9 @@ def run_mutation_campaign(
     except Exception as exc:
         return report_empty(f"baseline_replay_{type(exc).__name__}")
 
+    if on_qualified is not None:
+        on_qualified()
+
     try:
         candidate_batch = generate_candidates(
             exchanges, max_candidates, should_stop=lambda: stop_reason() is not None
@@ -1061,6 +1236,8 @@ def run_mutation_campaign(
     except (ValueError, TypeError, RecursionError) as exc:
         return report_empty(f"candidate_generation_{type(exc).__name__}")
     candidates = list(candidate_batch.candidates)
+    if on_candidates_discovered is not None:
+        on_candidates_discovered(len(candidates))
     omitted = candidate_batch.omitted_lower_bound
     results: list[MutantResult] = []
     row_contexts = data_rows if data_rows is not None else [None]
@@ -1117,6 +1294,8 @@ def run_mutation_campaign(
                     "timing_only_target",
                 )
             )
+            if on_candidate_processed is not None:
+                on_candidate_processed()
             continue
         row_exchanges = [
             item for item in exchanges if item.row_index == exchange.row_index
@@ -1151,6 +1330,8 @@ def run_mutation_campaign(
                         "row_identity_invalid",
                     )
                 )
+                if on_candidate_processed is not None:
+                    on_candidate_processed()
                 continue
             replay_rows = [copy.deepcopy(row_contexts[row_index])]
             local_row = 0
@@ -1159,6 +1340,7 @@ def run_mutation_campaign(
             local_mutation,
             cancel=lambda: stop_reason() is not None,
         )
+        processed_candidate = False
         try:
             run = RunService(executor=executor).run_collection(
                 prefix_collection,
@@ -1191,6 +1373,7 @@ def run_mutation_campaign(
                     outcome_reason,
                 )
             )
+            processed_candidate = True
         except JobCanceledError:
             after_error = stop_reason()
             outcome = (
@@ -1218,6 +1401,9 @@ def run_mutation_campaign(
                     type(exc).__name__,
                 )
             )
+            processed_candidate = True
+        if processed_candidate and on_candidate_processed is not None:
+            on_candidate_processed()
 
     killed_count = sum(item.outcome == MutantOutcome.KILLED for item in results)
     survived_count = sum(item.outcome == MutantOutcome.SURVIVED for item in results)

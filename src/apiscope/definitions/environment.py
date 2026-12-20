@@ -101,39 +101,46 @@ def load_environment(file_path: str | Path) -> Environment:
             f"Error reading environment file '{file_path}': {err}"
         ) from err
 
+    return parse_environment_content(content, str(path))
+
+
+def parse_environment_content(content: str | bytes, source_name: str) -> Environment:
+    """Parse validated environment bytes already read by an immutable loader."""
     try:
+        if isinstance(content, bytes):
+            content = content.decode("utf-8-sig")
         data = yaml.safe_load(content)
     except Exception as err:
         raise DefinitionError(
-            f"Malformed YAML in environment file '{file_path}': {err}"
+            f"Malformed YAML in environment file '{source_name}': {err}"
         ) from err
 
     if not isinstance(data, dict):
         raise DefinitionError(
-            f"Environment file '{file_path}' is empty or does not contain a mapping."
+            f"Environment file '{source_name}' is empty or does not contain a mapping."
         )
 
     name = data.get("name")
     if not name or not isinstance(name, str):
         raise DefinitionError(
-            f"Missing required 'name' in environment file '{file_path}'."
+            f"Missing required 'name' in environment file '{source_name}'."
         )
 
     variables = data.get("variables", {})
     if variables is None:
         variables = {}
     if not isinstance(variables, dict):
-        raise DefinitionError(f"'variables' must be a dictionary in '{file_path}'.")
+        raise DefinitionError(f"'variables' must be a dictionary in '{source_name}'.")
 
     secrets = data.get("secrets", [])
     if secrets is None:
         secrets = []
     if not isinstance(secrets, (list, set, tuple)):
-        raise DefinitionError(f"'secrets' must be a list in '{file_path}'.")
+        raise DefinitionError(f"'secrets' must be a list in '{source_name}'.")
 
     is_production = data.get("is_production", False)
     if type(is_production) is not bool:
-        raise DefinitionError(f"'is_production' must be a boolean in '{path}'.")
+        raise DefinitionError(f"'is_production' must be a boolean in '{source_name}'.")
 
     return Environment(
         name=name,

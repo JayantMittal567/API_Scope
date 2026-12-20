@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import (
     BaseModel,
@@ -483,6 +485,22 @@ def create_web_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def safe_validation_error(_request: Request, exc: RequestValidationError):
+        def json_safe(value: Any) -> Any:
+            if isinstance(value, float) and not math.isfinite(value):
+                return "[non-finite number]"
+            if isinstance(value, BaseException):
+                return type(value).__name__
+            if isinstance(value, dict):
+                return {key: json_safe(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [json_safe(item) for item in value]
+            return value
+
+        return JSONResponse({"detail": json_safe(exc.errors())}, status_code=422)
+
     app.include_router(create_jobs_router(cfg))
 
     @app.get("/login", response_class=HTMLResponse)

@@ -1,3 +1,21 @@
+# ApiScope Batch 3C Final Scoped Repair — 2026-12-20
+- Replaced synthetic redaction runtime variables with per-row contextual credential state; short credentials now receive provenance-aware masking after execution, including sensitive assertion diagnostics and structured previews.
+- Moved qualification progress emission to immediately before campaign execution and made nonempty whitespace-only direct-worker tag filters fail closed.
+- Regressions: user variable preservation/missing resolution, short one-to-three-character credential evidence/persistence and raw chaining, row isolation, qualification-stage observation, and direct worker whitespace tags.
+- Verification: six-file focused gate 176 passed, 1 skipped; final full suite 1,232 passed, 1 skipped in 179.34s; Ruff, format (231 files), compileall, and CRLF-aware diff check passed.
+- Limits: existing Windows symlink test unavailable; synchronous assertion/evaluation work remains cooperatively timed; historical rows remain unchanged.
+
+# ApiScope Batch 3C Consolidated Final Correction — 2026-12-20
+- C3-01–08 corrected immutable selection, shared credential classification/redaction, lifecycle callback boundaries, strict report integrity, bounded input reads, report completeness/progress, and overflow-safe numeric handling.
+- Added regressions for empty selection before dispatch/save/reload, bounded input overflow, unknown-total progress, callback propagation, and consistent report fixtures; focused coverage exercises API, RunService redaction, repository validation, and offline replay.
+- Verification: focused 170 passed, 1 skipped; full suite 1,226 passed, 1 skipped in 172.73s; Ruff passed; format passed (231 files); compileall passed; CRLF-aware diff check passed.
+- Limits: Windows symlink test unavailable; synchronous assertion and evaluation work remains cooperative. Worktree remains unstaged on `feat/step-3-mutation-testing` at `3e64453189418352aa4eb58eacc4b87910857877`.
+
+# ApiScope Batch 3C Final Integration — 2026-12-20
+- Integrated trusted single-invocation RunService capture, immutable hashed inputs, offline-only mutation qualification/evaluation, strict APIs, existing worker/progress/SSE, and Runs report controls.
+- Added atomic mutation-report storage and idempotent pre-worker SQLite job-type migration; baseline run links detach safely, and report retrieval validates bounded strict JSON.
+- Verification: focused 166 passed, 1 skipped; full suite 1,222 passed, 1 skipped; Ruff, format (231 files), compileall, SQL/layering scan, and CRLF-aware diff check passed.
+- Limits: existing Windows symlink fixture unavailable; synchronous assertion/evaluation work remains cooperatively timed; old unknown custom credential headers cannot be retroactively identified; Review ZIP: ApiScope-Step-3C-Review-20261220-171251.zip.
 # 2026-12-20 — Batch 3B Final Directed Corrections
 - R-01 fixed exact-budget truncation, zero-budget behavior, unique omitted-mutant accounting, partial campaign status and deterministic reason precedence; score denominator remains KILLED + SURVIVED only.
 - R-02 moved contextual URL/body/header evidence comparison to the successful unmutated RunService replay, added environment binding, and tested parameterized auth, row-specific extracted secrets, environment echoes, tampered evidence and zero network use. Timeout uses a controlled monotonic clock.

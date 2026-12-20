@@ -1,3 +1,4 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -357,3 +358,389 @@ def test_concurrent_cancel_and_failure_are_atomic(repo):
         results = [future.result() for future in outcomes]
     assert repo.get_job(job.job_id).status in {"CANCELING", "FAILED"}
     assert results.count("FAILED") + results.count("CANCELING") >= 1
+
+
+def _mutation_job(repo):
+    manifest = {"suite.yaml": "0" * 64}
+    return repo.create_job(
+        "mutation_campaign",
+        {
+            "workspace_ref": "default",
+            "suite_path": "suite.yaml",
+            "max_candidates": 100,
+            "timeout_seconds": 60,
+            "input_manifest": manifest,
+        },
+        "READ_ONLY",
+        "session:0123456789abcdef",
+    )
+
+
+def _mutation_report(fingerprint="f" * 64):
+    return {
+        "schema_version": "1.0",
+        "catalogue_version": "1.0",
+        "baseline_fingerprint": fingerprint,
+        "target_identity": "target",
+        "settings": {"max_candidates": 100, "timeout_seconds": 60},
+        "complete": True,
+        "score_is_partial": False,
+        "campaign_reason": None,
+        "generation_exclusions": {},
+        "candidate_counts": {
+            "generated": 1,
+            "omitted_lower_bound": 0,
+            "truncated": False,
+        },
+        "outcome_counts": {"killed": 1, "survived": 0, "excluded": {}},
+        "oracle_kill_score": 100.0,
+        "targets": {"target": {"killed": 1, "survived": 0, "excluded": 0}},
+        "mutants": [
+            {
+                "mutation_id": "m-1",
+                "target": "target",
+                "category": "status",
+                "outcome": "KILLED",
+                "reason_code": "assertion_failed",
+                "diagnostic": "",
+            }
+        ],
+    }
+
+
+def test_atomic_mutation_report_completion_and_null_run_reference(repo):
+    job = _mutation_job(repo)
+    running = repo.claim_next_queued()
+    report_id = "5e7006b1-1172-4b62-b149-92cdb77a9b3e"
+    report = _mutation_report()
+    completed = repo.complete_mutation_campaign(
+        running.job_id,
+        report_id,
+        None,
+        report,
+        {
+            "mutation_report_id": report_id,
+            "run_id": None,
+            "oracle_kill_score": 100.0,
+            "complete": True,
+            "candidate_count": 1,
+            "killed_count": 1,
+            "survived_count": 0,
+            "excluded_count": 0,
+            "reason_code": None,
+        },
+    )
+    assert completed.status == "COMPLETED"
+    stored = repo.get_mutation_report(report_id)
+    assert stored is not None
+    assert stored.job_id == job.job_id and stored.run_id is None
+    assert stored.report == report
+    assert [
+        event["event_type"] for event in repo.list_events_after(job.job_id, 0).events
+    ] == [
+        "QUEUED",
+        "RUNNING",
+        "COMPLETED",
+    ]
+    with pytest.raises(JobStateConflictError):
+        repo.complete_mutation_campaign(
+            job.job_id,
+            report_id,
+            None,
+            report,
+            {
+                "mutation_report_id": report_id,
+                "run_id": None,
+                "oracle_kill_score": 100.0,
+                "complete": True,
+                "candidate_count": 1,
+                "killed_count": 1,
+                "survived_count": 0,
+                "excluded_count": 0,
+                "reason_code": None,
+            },
+        )
+
+
+def test_mutation_report_completion_rolls_back_on_terminal_event_failure(repo):
+    job = _mutation_job(repo)
+    running = repo.claim_next_queued()
+    with repo.db_manager.connection() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_mutation_completed BEFORE INSERT ON job_events "
+            "WHEN NEW.event_type='COMPLETED' BEGIN SELECT RAISE(ABORT,'reject'); END"
+        )
+    report_id = "afeb5671-f223-47af-87bd-fc2c07d55d2f"
+    with pytest.raises(JobPersistenceError):
+        repo.complete_mutation_campaign(
+            running.job_id,
+            report_id,
+            None,
+            _mutation_report(),
+            {
+                "mutation_report_id": report_id,
+                "run_id": None,
+                "oracle_kill_score": 100.0,
+                "complete": True,
+                "candidate_count": 1,
+                "killed_count": 1,
+                "survived_count": 0,
+                "excluded_count": 0,
+                "reason_code": None,
+            },
+        )
+    assert repo.get_job(job.job_id).status == "RUNNING"
+    assert repo.get_mutation_report(report_id) is None
+
+
+def test_mutation_report_size_and_strict_json_are_rejected(repo):
+    job = _mutation_job(repo)
+    running = repo.claim_next_queued()
+    report = _mutation_report()
+    report["diagnostic"] = "é" * 140_000
+    with pytest.raises(JobPayloadError):
+        repo.complete_mutation_campaign(
+            running.job_id,
+            "cc5ec9bb-9725-48e9-918b-5abf6e20509f",
+            None,
+            report,
+            {
+                "mutation_report_id": "cc5ec9bb-9725-48e9-918b-5abf6e20509f",
+                "run_id": None,
+                "oracle_kill_score": 100.0,
+                "complete": True,
+                "candidate_count": 1,
+                "killed_count": 1,
+                "survived_count": 0,
+                "excluded_count": 0,
+                "reason_code": None,
+            },
+        )
+    assert repo.get_job(job.job_id).status == "RUNNING"
+
+
+def test_corrupt_persisted_mutation_report_fails_closed(repo):
+    from apiscope.data.repositories import JobPersistenceError
+
+    job = _mutation_job(repo)
+    running = repo.claim_next_queued()
+    report_id = "3a1a05dd-04a7-4358-917e-ffb60a5cf584"
+    repo.complete_mutation_campaign(
+        running.job_id,
+        report_id,
+        None,
+        _mutation_report(),
+        {
+            "mutation_report_id": report_id,
+            "run_id": None,
+            "oracle_kill_score": 100.0,
+            "complete": True,
+            "candidate_count": 1,
+            "killed_count": 1,
+            "survived_count": 0,
+            "excluded_count": 0,
+            "reason_code": None,
+        },
+    )
+    with repo.db_manager.connection() as conn:
+        conn.execute(
+            "UPDATE mutation_reports SET report_json=? WHERE report_id=?",
+            ('{"oracle_kill_score":100,"diagnostic":"private raw data"}', report_id),
+        )
+    with pytest.raises(JobPersistenceError, match="Stored mutation report is invalid"):
+        repo.get_mutation_report(report_id)
+    assert repo.get_job(job.job_id).status == "COMPLETED"
+
+
+def test_mutation_cancellation_wins_atomic_report_completion(repo):
+    job = _mutation_job(repo)
+    running = repo.claim_next_queued()
+    repo.request_cancel(job.job_id)
+    report_id = "8ab89f1b-1adb-481c-a6af-80351e17c66f"
+    with pytest.raises(JobStateConflictError):
+        repo.complete_mutation_campaign(
+            running.job_id,
+            report_id,
+            None,
+            _mutation_report(),
+            {
+                "mutation_report_id": report_id,
+                "run_id": None,
+                "oracle_kill_score": 100.0,
+                "complete": True,
+                "candidate_count": 1,
+                "killed_count": 1,
+                "survived_count": 0,
+                "excluded_count": 0,
+                "reason_code": None,
+            },
+        )
+    assert repo.get_job(job.job_id).status == "CANCELING"
+    assert repo.get_mutation_report(report_id) is None
+
+
+def test_terminal_job_pruning_cascades_mutation_report(repo):
+    job = _mutation_job(repo)
+    running = repo.claim_next_queued()
+    report_id = "1b6ef120-a476-468f-82ca-ff08f42d5c99"
+    repo.complete_mutation_campaign(
+        running.job_id,
+        report_id,
+        None,
+        _mutation_report(),
+        {
+            "mutation_report_id": report_id,
+            "run_id": None,
+            "oracle_kill_score": 100.0,
+            "complete": True,
+            "candidate_count": 1,
+            "killed_count": 1,
+            "survived_count": 0,
+            "excluded_count": 0,
+            "reason_code": None,
+        },
+    )
+    with repo.db_manager.connection() as conn:
+        conn.execute(
+            "UPDATE jobs SET finished_at='2000-01-01T00:00:00.000000Z' WHERE job_id=?",
+            (job.job_id,),
+        )
+    assert repo.prune_terminal_jobs() == 1
+    assert repo.get_job(job.job_id) is None
+    assert repo.get_mutation_report(report_id) is None
+
+
+def _create_pre_3c_database(path):
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            """CREATE TABLE runs(
+                run_id TEXT PRIMARY KEY, environment_name TEXT, started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL, duration_ms REAL NOT NULL,
+                total_tests INTEGER NOT NULL, passed_tests INTEGER NOT NULL,
+                failed_tests INTEGER NOT NULL, error_tests INTEGER NOT NULL,
+                skipped_tests INTEGER NOT NULL, has_warnings INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL CHECK(job_type IN ('suite_run','guided_preview')),
+                status TEXT NOT NULL CHECK(status IN ('QUEUED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
+                payload_json TEXT NOT NULL,
+                safety_mode TEXT NOT NULL CHECK(safety_mode IN ('READ_ONLY','PERMIT_MUTATIONS','PERMIT_ALL')),
+                actor_session_id TEXT NOT NULL,
+                progress_current INTEGER NOT NULL DEFAULT 0 CHECK(progress_current >= 0),
+                progress_total INTEGER CHECK(progress_total IS NULL OR progress_total >= 0),
+                progress_message TEXT NOT NULL DEFAULT '', run_id TEXT,
+                result_json TEXT, error_code TEXT, error_message TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+                events_truncated_before_id INTEGER NOT NULL DEFAULT 0 CHECK(events_truncated_before_id >= 0),
+                created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, updated_at TEXT NOT NULL,
+                CHECK(progress_total IS NULL OR progress_current <= progress_total),
+                CHECK((status IN ('COMPLETED','FAILED','CANCELED') AND finished_at IS NOT NULL) OR
+                          (status IN ('QUEUED','RUNNING','CANCELING') AND finished_at IS NULL)),
+                FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE SET NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX idx_jobs_created ON jobs(created_at DESC,job_id DESC)"
+        )
+        conn.execute("CREATE INDEX idx_jobs_status_type ON jobs(status,job_type)")
+        conn.execute("CREATE INDEX idx_jobs_claim ON jobs(status,created_at,job_id)")
+        conn.execute(
+            """CREATE TABLE job_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL,
+                data_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO runs(run_id,started_at,finished_at,duration_ms,total_tests,passed_tests,failed_tests,error_tests,skipped_tests) VALUES('legacy-run','a','a',0,0,0,0,0,0)"
+        )
+        conn.execute(
+            """INSERT INTO jobs(
+                job_id,job_type,status,payload_json,safety_mode,actor_session_id,
+                run_id,created_at,updated_at
+            ) VALUES('legacy-job','suite_run','QUEUED','{}','READ_ONLY',
+                     'session:0123456789abcdef','legacy-run','a','a')"""
+        )
+        conn.execute(
+            "INSERT INTO job_events(event_id,job_id,event_type,status,message,data_json,created_at) VALUES(101,'legacy-job','QUEUED','QUEUED','queued','{}','a')"
+        )
+        conn.execute("UPDATE sqlite_sequence SET seq=900 WHERE name='job_events'")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_pre_3c_job_schema_migration_preserves_events_runs_and_sequence(tmp_path):
+    path = tmp_path / "pre-3c.db"
+    _create_pre_3c_database(path)
+    manager = DatabaseManager(path)
+    repository = JobRepository(manager)
+    try:
+        assert repository.get_job("legacy-job").run_id == "legacy-run"
+        page = repository.list_events_after("legacy-job", 0)
+        assert [event["event_id"] for event in page.events] == [101]
+        with manager.connection() as conn:
+            assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            table_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
+            ).fetchone()[0]
+            assert "mutation_campaign" in table_sql
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        repository.append_event("legacy-job", "INFO", "continued")
+        events = repository.list_events_after("legacy-job", 0).events
+        assert events[-1]["event_id"] == 901
+        assert check_database_readiness(str(path))
+        JobRepository(manager)
+        assert repository.get_job("legacy-job").run_id == "legacy-run"
+    finally:
+        manager.close()
+
+
+def test_pre_3c_migration_failure_rolls_back_and_restores_foreign_keys(
+    tmp_path, monkeypatch
+):
+    import apiscope.data.repositories as repository_module
+
+    path = tmp_path / "pre-3c-rollback.db"
+    _create_pre_3c_database(path)
+
+    def fail_schema(_conn):
+        raise sqlite3.OperationalError("injected migration failure")
+
+    monkeypatch.setattr(
+        repository_module, "_create_mutation_report_schema", fail_schema
+    )
+    manager = DatabaseManager(path)
+    with pytest.raises(sqlite3.OperationalError):
+        JobRepository(manager)
+    try:
+        with manager.connection() as conn:
+            assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            table_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
+            ).fetchone()[0]
+            assert "mutation_campaign" not in table_sql
+            assert (
+                conn.execute(
+                    "SELECT run_id FROM jobs WHERE job_id='legacy-job'"
+                ).fetchone()[0]
+                == "legacy-run"
+            )
+            assert (
+                conn.execute(
+                    "SELECT event_id FROM job_events WHERE job_id='legacy-job'"
+                ).fetchone()[0]
+                == 101
+            )
+    finally:
+        manager.close()

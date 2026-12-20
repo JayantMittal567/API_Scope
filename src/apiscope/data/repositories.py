@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from apiscope.core.exceptions import ConfigurationError
+from apiscope.core.logging_config import mask_public_headers
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.data.connection import DatabaseManager
 from apiscope.reports.models import TrendPoint, TrendSummary
@@ -34,10 +35,11 @@ REQUIRED_TABLES: frozenset[str] = frozenset(
         "planning_approvals",
         "jobs",
         "job_events",
+        "mutation_reports",
     }
 )
 
-JOB_TYPES = frozenset({"suite_run", "guided_preview"})
+JOB_TYPES = frozenset({"suite_run", "guided_preview", "mutation_campaign"})
 JOB_STATUSES = frozenset(
     {"QUEUED", "RUNNING", "CANCELING", "COMPLETED", "FAILED", "CANCELED"}
 )
@@ -66,6 +68,22 @@ JOB_PAYLOAD_FIELDS = {
             "target_origin",
             "environment_name",
             "confirm_isolated_env",
+        }
+    ),
+    "mutation_campaign": frozenset(
+        {
+            "workspace_ref",
+            "suite_path",
+            "env_file",
+            "module",
+            "tags",
+            "data_file",
+            "environment_name",
+            "allow_mutation",
+            "confirm_isolated_env",
+            "max_candidates",
+            "timeout_seconds",
+            "input_manifest",
         }
     ),
 }
@@ -132,6 +150,221 @@ class JobEventPage:
     history_incomplete: bool
 
 
+@dataclass(frozen=True)
+class MutationReportRecord:
+    report_id: str
+    job_id: str
+    run_id: str | None
+    baseline_fingerprint: str
+    oracle_kill_score: float | None
+    complete: bool
+    report: dict[str, Any]
+    created_at: str
+
+
+def _finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("Non-finite report number")
+    return parsed
+
+
+def _validate_mutation_report_shape(report: dict[str, Any]) -> None:
+    required = {
+        "schema_version",
+        "catalogue_version",
+        "baseline_fingerprint",
+        "target_identity",
+        "settings",
+        "complete",
+        "score_is_partial",
+        "campaign_reason",
+        "generation_exclusions",
+        "candidate_counts",
+        "outcome_counts",
+        "oracle_kill_score",
+        "targets",
+        "mutants",
+    }
+    if set(report) != required:
+        raise JobPayloadError("Invalid mutation report shape")
+    if (
+        report["schema_version"] != "1.0"
+        or report["catalogue_version"] != "1.0"
+        or not isinstance(report["baseline_fingerprint"], str)
+        or not report["baseline_fingerprint"]
+        or not isinstance(report["target_identity"], str)
+        or type(report["complete"]) is not bool
+        or type(report["score_is_partial"]) is not bool
+        or report["score_is_partial"]
+        != (report["oracle_kill_score"] is not None and not report["complete"])
+        or report["campaign_reason"] is not None
+        and not isinstance(report["campaign_reason"], str)
+        or not isinstance(report["settings"], dict)
+        or not isinstance(report["generation_exclusions"], dict)
+        or not isinstance(report["targets"], dict)
+        or not isinstance(report["mutants"], list)
+        or len(report["mutants"]) > 100
+        or any(
+            not isinstance(key, str) or type(value) is not int or value < 0
+            for key, value in report["generation_exclusions"].items()
+        )
+        or any(
+            not isinstance(name, str)
+            or not isinstance(counts, dict)
+            or set(counts) != {"killed", "survived", "excluded"}
+            or any(type(value) is not int or value < 0 for value in counts.values())
+            for name, counts in report["targets"].items()
+        )
+    ):
+        raise JobPayloadError("Invalid mutation report fields")
+    candidate_counts = report["candidate_counts"]
+    if (
+        not isinstance(candidate_counts, dict)
+        or set(candidate_counts) != {"generated", "omitted_lower_bound", "truncated"}
+        or any(
+            type(candidate_counts[key]) is not int or candidate_counts[key] < 0
+            for key in ("generated", "omitted_lower_bound")
+        )
+        or type(candidate_counts["truncated"]) is not bool
+    ):
+        raise JobPayloadError("Invalid mutation candidate counts")
+    outcomes = report["outcome_counts"]
+    if (
+        not isinstance(outcomes, dict)
+        or set(outcomes) != {"killed", "survived", "excluded"}
+        or any(
+            type(outcomes[key]) is not int or outcomes[key] < 0
+            for key in ("killed", "survived")
+        )
+        or not isinstance(outcomes["excluded"], dict)
+        or any(
+            not isinstance(key, str) or type(value) is not int or value < 0
+            for key, value in outcomes["excluded"].items()
+        )
+    ):
+        raise JobPayloadError("Invalid mutation outcome counts")
+    score = report["oracle_kill_score"]
+    if score is not None and (
+        type(score) not in (int, float)
+        or (isinstance(score, float) and not math.isfinite(score))
+        or not 0 <= score <= 100
+    ):
+        raise JobPayloadError("Invalid mutation score")
+    if any(
+        not isinstance(mutant, dict)
+        or set(mutant)
+        != {"mutation_id", "target", "category", "outcome", "reason_code", "diagnostic"}
+        or any(not isinstance(mutant.get(field), str) for field in mutant)
+        or len(mutant["diagnostic"].encode("utf-8")) > 240
+        for mutant in report["mutants"]
+    ):
+        raise JobPayloadError("Invalid mutation diagnostics")
+    if any(
+        item["outcome"]
+        not in {
+            "KILLED",
+            "SURVIVED",
+            "UNSUPPORTED",
+            "EQUIVALENT",
+            "INCONCLUSIVE",
+            "TIMED_OUT",
+            "CANCELED",
+        }
+        for item in report["mutants"]
+    ):
+        raise JobPayloadError("Invalid mutation outcome")
+
+    settings = report["settings"]
+    simple_settings = {"max_candidates", "timeout_seconds"}
+    full_settings = simple_settings | {
+        "safety_mode",
+        "allow_mutations",
+        "allow_destructive",
+        "environment_fingerprint",
+    }
+    if set(settings) not in (simple_settings, full_settings):
+        raise JobPayloadError("Invalid mutation settings")
+    max_candidates = settings.get("max_candidates")
+    timeout = settings.get("timeout_seconds")
+    if (
+        type(max_candidates) is not int
+        or not 0 <= max_candidates <= 100
+        or type(timeout) not in (int, float)
+        or (isinstance(timeout, float) and not math.isfinite(timeout))
+        or not 0 < timeout <= 60
+    ):
+        raise JobPayloadError("Invalid mutation settings")
+    if "safety_mode" in settings and (
+        settings["safety_mode"] not in {"READ_ONLY", "PERMIT_MUTATIONS", "PERMIT_ALL"}
+        or type(settings["allow_mutations"]) is not bool
+        or type(settings["allow_destructive"]) is not bool
+        or settings["environment_fingerprint"] is not None
+        and (
+            not isinstance(settings["environment_fingerprint"], str)
+            or len(settings["environment_fingerprint"]) > 64
+        )
+    ):
+        raise JobPayloadError("Invalid mutation settings")
+    if report["schema_version"] != "1.0" or report["catalogue_version"] != "1.0":
+        raise JobPayloadError("Unsupported mutation report version")
+    mutants = report["mutants"]
+    identifiers = [item["mutation_id"] for item in mutants]
+    if len(set(identifiers)) != len(identifiers):
+        raise JobPayloadError("Duplicate mutation identifiers")
+    candidate_counts = report["candidate_counts"]
+    outcomes = report["outcome_counts"]
+    if (
+        candidate_counts["generated"] != len(mutants)
+        or candidate_counts["generated"] > max_candidates
+    ):
+        raise JobPayloadError("Mutation candidate count mismatch")
+    actual_killed = sum(item["outcome"] == "KILLED" for item in mutants)
+    actual_survived = sum(item["outcome"] == "SURVIVED" for item in mutants)
+    actual_excluded: dict[str, int] = {}
+    actual_targets: dict[str, dict[str, int]] = {}
+    for item in mutants:
+        bucket = actual_targets.setdefault(
+            item["target"], {"killed": 0, "survived": 0, "excluded": 0}
+        )
+        if item["outcome"] == "KILLED":
+            bucket["killed"] += 1
+        elif item["outcome"] == "SURVIVED":
+            bucket["survived"] += 1
+        else:
+            bucket["excluded"] += 1
+            actual_excluded[item["reason_code"]] = (
+                actual_excluded.get(item["reason_code"], 0) + 1
+            )
+    if (outcomes["killed"], outcomes["survived"], outcomes["excluded"]) != (
+        actual_killed,
+        actual_survived,
+        actual_excluded,
+    ):
+        raise JobPayloadError("Mutation outcome count mismatch")
+    if report["targets"] != actual_targets:
+        raise JobPayloadError("Mutation target count mismatch")
+    denominator = actual_killed + actual_survived
+    expected_score = (
+        round(100 * actual_killed / denominator, 2) if denominator else None
+    )
+    if report["oracle_kill_score"] != expected_score:
+        raise JobPayloadError("Mutation score mismatch")
+    if report["complete"] and (
+        candidate_counts["truncated"]
+        or candidate_counts["omitted_lower_bound"]
+        or any(
+            reason != "equivalent_or_duplicate"
+            for reason in report["generation_exclusions"]
+        )
+        or any(
+            item["outcome"] in {"INCONCLUSIVE", "TIMED_OUT", "CANCELED"}
+            for item in mutants
+        )
+    ):
+        raise JobPayloadError("Complete report contains incomplete campaign evidence")
+
+
 def _job_timestamp(value: datetime | None = None) -> str:
     value = value or datetime.now(UTC)
     if value.tzinfo is None or value.utcoffset() is None:
@@ -177,12 +410,161 @@ def _migrate_case_results_columns(conn: sqlite3.Connection) -> None:
                 raise
 
 
+def _jobs_table_sql(table_name: str = "jobs") -> str:
+    if table_name not in {"jobs", "jobs_mutation_new"}:
+        raise ValueError("Invalid jobs table name")
+    return f"""CREATE TABLE IF NOT EXISTS {table_name} (
+        job_id TEXT PRIMARY KEY,
+        job_type TEXT NOT NULL CHECK(job_type IN ('suite_run','guided_preview','mutation_campaign')),
+        status TEXT NOT NULL CHECK(status IN ('QUEUED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
+        payload_json TEXT NOT NULL,
+        safety_mode TEXT NOT NULL CHECK(safety_mode IN ('READ_ONLY','PERMIT_MUTATIONS','PERMIT_ALL')),
+        actor_session_id TEXT NOT NULL,
+        progress_current INTEGER NOT NULL DEFAULT 0 CHECK(progress_current >= 0),
+        progress_total INTEGER CHECK(progress_total IS NULL OR progress_total >= 0),
+        progress_message TEXT NOT NULL DEFAULT '',
+        run_id TEXT,
+        result_json TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+        events_truncated_before_id INTEGER NOT NULL DEFAULT 0 CHECK(events_truncated_before_id >= 0),
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        updated_at TEXT NOT NULL,
+        CHECK(progress_total IS NULL OR progress_current <= progress_total),
+        CHECK((status IN ('COMPLETED','FAILED','CANCELED') AND finished_at IS NOT NULL) OR
+              (status IN ('QUEUED','RUNNING','CANCELING') AND finished_at IS NULL)),
+        FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE SET NULL
+    )"""
+
+
+def _create_mutation_report_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS mutation_reports (
+            report_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL UNIQUE,
+            run_id TEXT,
+            baseline_fingerprint TEXT NOT NULL,
+            oracle_kill_score REAL CHECK(
+                oracle_kill_score IS NULL OR
+                (typeof(oracle_kill_score) IN ('real','integer') AND
+                 oracle_kill_score >= 0 AND oracle_kill_score <= 100)
+            ),
+            complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+            report_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE,
+            FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE SET NULL
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mutation_reports_created "
+        "ON mutation_reports(created_at DESC, report_id DESC)"
+    )
+
+
+def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
+    """Reliably extend the jobs CHECK constraint before worker recovery starts."""
+    if conn.in_transaction:
+        raise sqlite3.OperationalError(
+            "Job schema migration requires an idle connection"
+        )
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
+    ).fetchone()
+    if row is None:
+        return
+    schema_sql = row[0] or ""
+    if "mutation_campaign" in schema_sql:
+        return
+    if not all(kind in schema_sql for kind in ("suite_run", "guided_preview")):
+        raise sqlite3.DatabaseError("Unsupported existing jobs schema")
+    indexes = [
+        item[0]
+        for item in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='jobs' "
+            "AND sql IS NOT NULL ORDER BY name"
+        )
+    ]
+    conn.execute("PRAGMA foreign_keys=OFF")
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 0:
+        raise sqlite3.DatabaseError("Could not disable foreign keys for migration")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
+        ).fetchone()
+        if current is not None and "mutation_campaign" in (current[0] or ""):
+            _create_mutation_report_schema(conn)
+            if conn.execute("PRAGMA foreign_key_check").fetchall():
+                raise sqlite3.IntegrityError(
+                    "Foreign key check failed after concurrent job migration"
+                )
+            conn.commit()
+            return
+        conn.execute(_jobs_table_sql("jobs_mutation_new"))
+        columns = [
+            "job_id",
+            "job_type",
+            "status",
+            "payload_json",
+            "safety_mode",
+            "actor_session_id",
+            "progress_current",
+            "progress_total",
+            "progress_message",
+            "run_id",
+            "result_json",
+            "error_code",
+            "error_message",
+            "cancel_requested",
+            "events_truncated_before_id",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "updated_at",
+        ]
+        names = ",".join(columns)
+        conn.execute(f"INSERT INTO jobs_mutation_new({names}) SELECT {names} FROM jobs")
+        conn.execute("DROP TABLE jobs")
+        conn.execute("ALTER TABLE jobs_mutation_new RENAME TO jobs")
+        for statement in indexes:
+            conn.execute(statement)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_created "
+            "ON jobs(created_at DESC, job_id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_status_type ON jobs(status, job_type)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
+            "ON jobs(status, created_at, job_id)"
+        )
+        _create_mutation_report_schema(conn)
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise sqlite3.IntegrityError("Foreign key check failed after job migration")
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise sqlite3.DatabaseError("Could not restore foreign key enforcement")
+
+
 def initialize_schema(conn: sqlite3.Connection) -> None:
     """Create ApiScope database tables and indexes if they do not exist.
 
     Args:
         conn: Open SQLite connection.
     """
+    _migrate_jobs_for_mutation_campaign(conn)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS runs (
@@ -283,22 +665,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_planning_approvals_history ON planning_approvals(plan_id,scenario_id,decided_at DESC)"
     )
-    conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
-        job_id TEXT PRIMARY KEY, job_type TEXT NOT NULL CHECK(job_type IN ('suite_run','guided_preview')),
-        status TEXT NOT NULL CHECK(status IN ('QUEUED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
-        payload_json TEXT NOT NULL, safety_mode TEXT NOT NULL CHECK(safety_mode IN ('READ_ONLY','PERMIT_MUTATIONS','PERMIT_ALL')), actor_session_id TEXT NOT NULL,
-        progress_current INTEGER NOT NULL DEFAULT 0 CHECK(progress_current >= 0),
-        progress_total INTEGER CHECK(progress_total IS NULL OR progress_total >= 0),
-        progress_message TEXT NOT NULL DEFAULT '', run_id TEXT,
-        result_json TEXT, error_code TEXT, error_message TEXT,
-        cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
-        events_truncated_before_id INTEGER NOT NULL DEFAULT 0 CHECK(events_truncated_before_id >= 0),
-        created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, updated_at TEXT NOT NULL,
-        CHECK(progress_total IS NULL OR progress_current <= progress_total),
-        CHECK((status IN ('COMPLETED','FAILED','CANCELED') AND finished_at IS NOT NULL) OR
-              (status IN ('QUEUED','RUNNING','CANCELING') AND finished_at IS NULL)),
-        FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE SET NULL
-    )""")
+    conn.execute(_jobs_table_sql())
     conn.execute("""CREATE TABLE IF NOT EXISTS job_events (
         event_id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
         event_type TEXT NOT NULL CHECK(event_type IN ('QUEUED','RUNNING','PROGRESS','CANCELING','CANCELED','COMPLETED','FAILED','INFO','WARNING')),
@@ -318,6 +685,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_job_events_job_event ON job_events(job_id, event_id)"
     )
+    _create_mutation_report_schema(conn)
 
 
 @dataclass
@@ -780,7 +1148,7 @@ class JobRepository:
     def _validate_job_payload(job_type: str, payload: dict[str, Any]) -> None:
         required = (
             {"workspace_ref", "suite_path"}
-            if job_type == "suite_run"
+            if job_type in {"suite_run", "mutation_campaign"}
             else {"workspace_ref", "spec_path"}
         )
         if not required.issubset(payload):
@@ -791,6 +1159,9 @@ class JobRepository:
             "tags",
             "allow_mutation",
             "confirm_isolated_env",
+            "max_candidates",
+            "timeout_seconds",
+            "input_manifest",
         }
         for field in string_fields:
             if field in payload:
@@ -804,6 +1175,32 @@ class JobRepository:
         for field in {"allow_mutation", "confirm_isolated_env"} & payload.keys():
             if type(payload[field]) is not bool:
                 raise JobPayloadError(f"Invalid {field}")
+        if job_type == "mutation_campaign":
+            candidates = payload.get("max_candidates", 100)
+            timeout = payload.get("timeout_seconds", 60.0)
+            if type(candidates) is not int or not 0 <= candidates <= 100:
+                raise JobPayloadError("Invalid max_candidates")
+            if (
+                type(timeout) not in (int, float)
+                or (isinstance(timeout, float) and not math.isfinite(timeout))
+                or not 0 < timeout <= 60
+            ):
+                raise JobPayloadError("Invalid timeout_seconds")
+            manifest = payload.get("input_manifest")
+            if (
+                not isinstance(manifest, dict)
+                or not manifest
+                or len(manifest) > 128
+                or any(
+                    not isinstance(path, str)
+                    or not path
+                    or len(path.encode("utf-8")) > 4096
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for path, digest in manifest.items()
+                )
+            ):
+                raise JobPayloadError("Invalid input manifest")
         if "tags" in payload:
             tags = payload["tags"]
             if (
@@ -912,8 +1309,10 @@ class JobRepository:
                 details = conn.execute(
                     "SELECT job_type,run_id FROM jobs WHERE job_id=?", (job_id,)
                 ).fetchone()
-                if details["job_type"] != "suite_run":
-                    raise JobStateConflictError("Only suite_run jobs can attach a run")
+                if details["job_type"] not in {"suite_run", "mutation_campaign"}:
+                    raise JobStateConflictError(
+                        "Only suite_run and mutation_campaign jobs can attach a run"
+                    )
                 if details["run_id"] is not None and details["run_id"] != run_id:
                     raise JobStateConflictError(
                         "Job already references a different run"
@@ -1051,6 +1450,11 @@ class JobRepository:
         *,
         run_id: str | None = None,
     ) -> JobRecord:
+        current = self.get_job(job_id)
+        if current is not None and current.job_type == "mutation_campaign":
+            raise JobStateConflictError(
+                "Mutation campaigns require atomic report finalization"
+            )
         encoded = self._json(result, JOB_RESULT_MAX, "result summary")
         if not isinstance(result, dict):
             raise JobPayloadError("Result summary must be an object")
@@ -1063,6 +1467,145 @@ class JobRepository:
             run_id=run_id,
             now=now,
         )
+
+    def complete_mutation_campaign(
+        self,
+        job_id: str,
+        report_id: str,
+        run_id: str | None,
+        report: dict[str, Any],
+        result_summary: dict[str, Any],
+        now: datetime | None = None,
+    ) -> JobRecord:
+        """Atomically attach a mutation report and complete its owning job."""
+        if not isinstance(report_id, str) or not re.fullmatch(
+            r"[0-9a-fA-F-]{36}", report_id
+        ):
+            raise JobPayloadError("Invalid mutation report identifier")
+        if not isinstance(report, dict) or not isinstance(result_summary, dict):
+            raise JobPayloadError("Invalid mutation report data")
+        _validate_mutation_report_shape(report)
+        encoded = self._json(report, 256 * 1024, "mutation report")
+        summary_json = self._json(result_summary, JOB_RESULT_MAX, "result summary")
+        fingerprint = report.get("baseline_fingerprint")
+        score = report.get("oracle_kill_score")
+        complete = report.get("complete")
+        if (
+            not isinstance(fingerprint, str)
+            or not fingerprint
+            or len(fingerprint) > 128
+            or type(complete) is not bool
+            or (
+                score is not None
+                and (
+                    type(score) not in (int, float)
+                    or (isinstance(score, float) and not math.isfinite(score))
+                    or not 0 <= score <= 100
+                )
+            )
+        ):
+            raise JobPayloadError("Invalid mutation report fields")
+        if (
+            result_summary.get("mutation_report_id") != report_id
+            or result_summary.get("run_id") != run_id
+            or result_summary.get("oracle_kill_score") != score
+            or result_summary.get("complete") is not complete
+            or result_summary.get("candidate_count")
+            != report["candidate_counts"]["generated"]
+            or result_summary.get("killed_count") != report["outcome_counts"]["killed"]
+            or result_summary.get("survived_count")
+            != report["outcome_counts"]["survived"]
+            or result_summary.get("excluded_count")
+            != sum(report["outcome_counts"]["excluded"].values())
+            or result_summary.get("reason_code") != report["campaign_reason"]
+        ):
+            raise JobPayloadError("Mutation report summary mismatch")
+        stamp = _job_timestamp(now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT job_type,status,cancel_requested,run_id FROM jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if row["job_type"] != "mutation_campaign":
+                raise JobStateConflictError("Job is not a mutation campaign")
+            if row["status"] != "RUNNING" or row["cancel_requested"]:
+                raise JobStateConflictError("Mutation job cannot be completed")
+            if row["run_id"] is not None and row["run_id"] != run_id:
+                raise JobStateConflictError("Mutation job references another run")
+            conn.execute(
+                "INSERT INTO mutation_reports(report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    report_id,
+                    job_id,
+                    run_id,
+                    fingerprint,
+                    score,
+                    int(complete),
+                    encoded,
+                    stamp,
+                ),
+            )
+            cursor = conn.execute(
+                "UPDATE jobs SET status='COMPLETED',updated_at=?,finished_at=?,run_id=COALESCE(?,run_id),result_json=? WHERE job_id=? AND status='RUNNING' AND cancel_requested=0",
+                (stamp, stamp, run_id, summary_json, job_id),
+            )
+            if cursor.rowcount != 1:
+                raise JobStateConflictError("Mutation job completion lost a race")
+            self._event(
+                conn, job_id, "COMPLETED", "Mutation campaign completed", now=stamp
+            )
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            )
+
+    def get_mutation_report(self, report_id: str) -> MutationReportRecord | None:
+        try:
+            with self._connection() as conn:
+                row = conn.execute(
+                    "SELECT report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at FROM mutation_reports WHERE report_id=?",
+                    (report_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if len(row["report_json"].encode("utf-8")) > 256 * 1024:
+                    raise JobPersistenceError("Stored mutation report is invalid")
+
+                def reject_constant(_value: str) -> None:
+                    raise ValueError("Non-finite report number")
+
+                report = json.loads(
+                    row["report_json"],
+                    parse_constant=reject_constant,
+                    parse_float=lambda value: _finite_json_float(value),
+                )
+                try:
+                    _validate_mutation_report_shape(report)
+                except JobPayloadError as exc:
+                    raise JobPersistenceError(
+                        "Stored mutation report is invalid"
+                    ) from exc
+                if (
+                    not isinstance(report, dict)
+                    or report.get("baseline_fingerprint") != row["baseline_fingerprint"]
+                    or report.get("oracle_kill_score") != row["oracle_kill_score"]
+                    or report.get("complete") is not bool(row["complete"])
+                ):
+                    raise JobPersistenceError("Stored mutation report is invalid")
+                return MutationReportRecord(
+                    row["report_id"],
+                    row["job_id"],
+                    row["run_id"],
+                    row["baseline_fingerprint"],
+                    row["oracle_kill_score"],
+                    bool(row["complete"]),
+                    report,
+                    row["created_at"],
+                )
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise JobPersistenceError("Stored mutation report is invalid") from exc
 
     def fail_job(
         self,
@@ -1445,8 +1988,12 @@ class RunRepository:
                         url=c_row["url"],
                         status_code=c_row["status_code"],
                         elapsed_ms=c_row["elapsed_ms"],
-                        request_headers=json.loads(c_row["request_headers_json"]),
-                        response_headers=json.loads(c_row["response_headers_json"]),
+                        request_headers=mask_public_headers(
+                            json.loads(c_row["request_headers_json"])
+                        ),
+                        response_headers=mask_public_headers(
+                            json.loads(c_row["response_headers_json"])
+                        ),
                         assertion_results=assertion_dicts,
                         extracted_variables=json.loads(
                             c_row["extracted_variables_json"]

@@ -6,7 +6,7 @@ variable resolution, and response extraction without premature concrete coupling
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -26,6 +26,7 @@ class RequestExecutorProtocol(Protocol):
         request: HttpRequest,
         safety_policy: ExecutionSafetyPolicy | None = None,
         environment: Environment | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> HttpResponse:
         """Execute an HTTP request and return the observed response.
 

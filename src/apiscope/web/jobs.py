@@ -21,7 +21,15 @@ from uuid import UUID
 import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 from starlette.background import BackgroundTask
 
 from apiscope.core.exceptions import (
@@ -48,6 +56,7 @@ from apiscope.data.repositories import (
     SessionRepository,
 )
 from apiscope.definitions.environment import load_environment
+from apiscope.jobs.mutation_inputs import load_mutation_inputs
 from apiscope.planning.approval_service import (
     ApprovalError,
     PlanningApprovalService,
@@ -107,6 +116,14 @@ _SUMMARY_FIELDS = {
     "warning_count",
     "error_count",
     "summary_truncated",
+    "mutation_report_id",
+    "oracle_kill_score",
+    "complete",
+    "candidate_count",
+    "killed_count",
+    "survived_count",
+    "excluded_count",
+    "reason_code",
 }
 
 
@@ -123,6 +140,26 @@ class SuiteRunJobRequest(_StrictRequest):
     environment_name: StrictStr | None = None
     allow_mutation: StrictBool = False
     confirm_isolated_env: StrictBool = False
+
+
+class MutationCampaignJobRequest(SuiteRunJobRequest):
+    max_candidates: StrictInt = 100
+    timeout_seconds: StrictInt | StrictFloat = 60
+
+    @model_validator(mode="after")
+    def validate_campaign_limits(self) -> MutationCampaignJobRequest:
+        if not 0 <= self.max_candidates <= 100:
+            raise ValueError("max_candidates must be from 0 to 100")
+        if (
+            type(self.timeout_seconds) not in (int, float)
+            or (
+                isinstance(self.timeout_seconds, float)
+                and not math.isfinite(self.timeout_seconds)
+            )
+            or not 0 < self.timeout_seconds <= 60
+        ):
+            raise ValueError("timeout_seconds must be greater than 0 and at most 60")
+        return self
 
 
 class GuidedPreviewJobRequest(_StrictRequest):
@@ -246,6 +283,10 @@ def _safe_summary(record: JobRecord) -> dict[str, Any] | None:
         "blocked_tests",
         "warning_count",
         "error_count",
+        "candidate_count",
+        "killed_count",
+        "survived_count",
+        "excluded_count",
     ):
         if key in result and (type(result[key]) is not int or result[key] < 0):
             result.pop(key, None)
@@ -265,6 +306,29 @@ def _safe_summary(record: JobRecord) -> dict[str, Any] | None:
         or result["duration_ms"] < 0
     ):
         result.pop("duration_ms", None)
+    if "oracle_kill_score" in result and (
+        result["oracle_kill_score"] is not None
+        and (
+            type(result["oracle_kill_score"]) not in (int, float)
+            or not math.isfinite(result["oracle_kill_score"])
+            or not 0 <= result["oracle_kill_score"] <= 100
+        )
+    ):
+        result.pop("oracle_kill_score", None)
+    if "complete" in result and type(result["complete"]) is not bool:
+        result.pop("complete", None)
+    if (
+        "mutation_report_id" in result
+        and _valid_job_id(result["mutation_report_id"]) is None
+    ):
+        result.pop("mutation_report_id", None)
+    if "reason_code" in result and result["reason_code"] is not None:
+        result["reason_code"] = _safe_text(result["reason_code"], 128)
+    if record.job_type == "mutation_campaign":
+        if record.run_id is None:
+            result.pop("run_id", None)
+        else:
+            result["run_id"] = _safe_text(record.run_id, 128)
     expected_artifact = f"jobs/{record.job_id}"
     if result.get("artifact_dir") != expected_artifact:
         result.pop("artifact_dir", None)
@@ -526,6 +590,91 @@ def create_jobs_router(config: Any) -> APIRouter:
             logger.warning("Job wake notification failed (%s)", type(exc).__name__)
         return JSONResponse(_serialize_job(job), status_code=202)
 
+    @router.post("/api/jobs/mutation-campaign", status_code=202)
+    def submit_mutation_campaign(payload: MutationCampaignJobRequest, request: Request):
+        manager = require_manager(request)
+        if manager is None:
+            return JSONResponse(
+                {"error": "Background job service is unavailable"}, status_code=503
+            )
+        try:
+            inputs = load_mutation_inputs(
+                Path(config.base_dir).resolve(),
+                payload.suite_path,
+                payload.env_file,
+                payload.data_file,
+            )
+            requested_environment = (
+                payload.environment_name
+                or (inputs.environment.name if inputs.environment else None)
+                or config.environment_name
+                or "test"
+            ).strip()
+            server_environment = (config.environment_name or "test").strip()
+            loaded = inputs.environment
+            is_production = bool(loaded and loaded.is_production) or bool(
+                {server_environment.lower(), requested_environment.lower()}
+                & PRODUCTION_ENVIRONMENTS
+            )
+            policy = authorize_execution_policy(
+                server_allow_mutation=config.allow_mutation,
+                request_allow_mutation=payload.allow_mutation,
+                confirm_isolated_env=payload.confirm_isolated_env,
+                environment_name=loaded.name if loaded else requested_environment,
+                environment_is_production=is_production,
+            )
+            if policy.mode.value == "PERMIT_ALL":
+                raise ExecutionSafetyError("PERMIT_ALL is not allowed for web jobs")
+            job_payload: dict[str, Any] = {
+                "workspace_ref": "default",
+                "suite_path": payload.suite_path.strip(),
+                "environment_name": requested_environment,
+                "allow_mutation": payload.allow_mutation,
+                "confirm_isolated_env": payload.confirm_isolated_env,
+                "max_candidates": payload.max_candidates,
+                "timeout_seconds": payload.timeout_seconds,
+                "input_manifest": inputs.manifest,
+            }
+            for key, value in (
+                ("env_file", payload.env_file),
+                ("module", payload.module),
+                ("tags", payload.tags),
+                ("data_file", payload.data_file),
+            ):
+                if value is not None and value != "":
+                    job_payload[key] = value if key == "tags" else value.strip()
+        except PathTraversalError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except ExecutionSafetyError:
+            return JSONResponse({"error": "Mutation not authorized"}, status_code=403)
+        except (DefinitionError, ValueError, OSError) as exc:
+            return JSONResponse({"error": _safe_text(str(exc), 1024)}, status_code=400)
+
+        actor_id = _actor_id(request)
+        if actor_id is None:
+            return JSONResponse({"error": "Authentication required"}, status_code=401)
+        try:
+            job = manager.repository.create_job(
+                "mutation_campaign", job_payload, policy.mode.value, actor_id
+            )
+        except JobQueueFullError:
+            return JSONResponse(
+                {"error": "Background job queue is full"},
+                status_code=429,
+                headers={"Retry-After": "5"},
+            )
+        except JobPayloadError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except JobPersistenceError:
+            return JSONResponse(
+                {"error": "Job storage is unavailable"}, status_code=503
+            )
+        try:
+            manager.notify_new_job()
+        except Exception as exc:
+            logger.warning("Job wake notification failed (%s)", type(exc).__name__)
+        return JSONResponse(_serialize_job(job), status_code=202)
+
     @router.post("/api/jobs/guided-preview", status_code=202)
     def submit_guided_job(payload: GuidedPreviewJobRequest, request: Request):
         manager = require_manager(request)
@@ -692,6 +841,24 @@ def create_jobs_router(config: Any) -> APIRouter:
         if record is None:
             return JSONResponse({"error": "Job not found"}, status_code=404)
         return JSONResponse(_serialize_job(record))
+
+    @router.get("/api/mutation-reports/{report_id}")
+    def get_mutation_report(report_id: str, request: Request):
+        normalized_id = _valid_job_id(report_id)
+        if normalized_id is None:
+            return JSONResponse({"error": "Mutation report not found"}, status_code=404)
+        try:
+            with repository_for(request) as repository:
+                record = repository.get_mutation_report(normalized_id)
+        except (JobPersistenceError, sqlite3.Error, OSError):
+            return JSONResponse(
+                {"error": "Mutation report is unavailable"}, status_code=503
+            )
+        if record is None:
+            return JSONResponse({"error": "Mutation report not found"}, status_code=404)
+        report = dict(record.report)
+        report["run_id"] = record.run_id
+        return JSONResponse(report)
 
     @router.get("/api/jobs/{job_id}/events")
     def get_events(request: Request, job_id: str):

@@ -8,6 +8,7 @@ deterministic dependency skip logic, and per-row dataset parameterization.
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import time
 import uuid
@@ -41,8 +42,13 @@ from apiscope.core.executor import (
     _sanitize_url,
 )
 from apiscope.core.extractor import Extractor
-from apiscope.core.logging_config import get_logger, redact_sensitive_text
-from apiscope.core.models import ApiKeyAuth, BasicAuth, BearerAuth
+from apiscope.core.logging_config import (
+    get_logger,
+    is_sensitive_header_name,
+    mask_public_headers,
+    redact_sensitive_text,
+)
+from apiscope.core.models import ApiKeyAuth, ApiKeyLocation, BasicAuth, BearerAuth
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.core.safety import (
     DryRunReport,
@@ -76,6 +82,12 @@ def _is_secret_key(key: str) -> bool:
     """Check if a variable or header key name implies sensitive credential data."""
     k_lower = key.lower()
     return any(secret_term in k_lower for secret_term in _SECRET_KEYWORDS)
+
+
+def _header_api_key_name(auth: Any) -> str | None:
+    if isinstance(auth, ApiKeyAuth) and auth.location == ApiKeyLocation.HEADER:
+        return auth.name
+    return None
 
 
 def _find_referenced_variables(data: Any) -> set[str]:
@@ -178,6 +190,7 @@ class RunService:
         self,
         known_secrets: set[str],
         runtime_vars: dict[str, Any],
+        contextual_credentials: list[str] | None = None,
     ) -> list[str]:
         """Collect all active raw secret string values for output masking."""
         values: list[str] = []
@@ -186,6 +199,12 @@ class RunService:
                 str_v = str(v).strip()
                 if str_v:
                     values.append(str_v)
+        values.extend(
+            value.strip()
+            for value in contextual_credentials or []
+            if isinstance(value, str) and value.strip()
+        )
+        values = list(dict.fromkeys(values))
         # Sort longest first to avoid partial string replacements
         values.sort(key=len, reverse=True)
         return values
@@ -196,8 +215,12 @@ class RunService:
             return text
         sanitized = text
         for s in secret_values:
-            if s and s in sanitized:
+            if len(s) >= 4 and s in sanitized:
                 sanitized = sanitized.replace(s, "***")
+            elif len(s) < 4 and sanitized == s:
+                sanitized = "***"
+        if any(len(secret) < 4 and secret in sanitized for secret in secret_values):
+            return "***"
         return redact_sensitive_text(sanitized)
 
     def _mask_url(
@@ -205,10 +228,13 @@ class RunService:
         url: str,
         known_secrets: set[str],
         runtime_vars: dict[str, Any],
+        contextual_credentials: list[str] | None = None,
     ) -> str:
         """Sanitize URL userinfo and mask query params containing secret values."""
         clean_url = _sanitize_url(url)
-        secret_values = self._get_secret_values(known_secrets, runtime_vars)
+        secret_values = self._get_secret_values(
+            known_secrets, runtime_vars, contextual_credentials
+        )
         return self._mask_text(clean_url, secret_values)
 
     def _mask_headers(
@@ -216,21 +242,21 @@ class RunService:
         headers: dict[str, str],
         known_secrets: set[str],
         runtime_vars: dict[str, Any],
+        auth: Any = None,
+        contextual_credentials: list[str] | None = None,
     ) -> dict[str, str]:
         """Return a copy of headers with sensitive keys and secret values masked."""
-        secret_values = self._get_secret_values(known_secrets, runtime_vars)
+        secret_values = self._get_secret_values(
+            known_secrets, runtime_vars, contextual_credentials
+        )
+        api_key_name = _header_api_key_name(auth)
+        public_headers = mask_public_headers(headers, api_key_name)
         masked: dict[str, str] = {}
-        for k, v in headers.items():
-            k_lower = k.lower()
-            if _is_secret_key(k) or k_lower in (
-                "authorization",
-                "cookie",
-                "set-cookie",
-                "proxy-authorization",
-            ):
-                masked[k] = "***"
+        for k, v in public_headers.items():
+            if is_sensitive_header_name(k, api_key_name):
+                masked[k] = v
             else:
-                masked[k] = self._mask_text(str(v), secret_values)
+                masked[k] = self._mask_text(v, secret_values)
         return masked
 
     def _mask_extracted(
@@ -238,20 +264,39 @@ class RunService:
         extracted: dict[str, Any],
         known_secrets: set[str],
         runtime_vars: dict[str, Any],
+        contextual_credentials: list[str] | None = None,
     ) -> dict[str, Any]:
         """Return a copy of extracted variables with sensitive values masked."""
-        secret_values = self._get_secret_values(known_secrets, runtime_vars)
+        secret_values = self._get_secret_values(
+            known_secrets, runtime_vars, contextual_credentials
+        )
         masked: dict[str, Any] = {}
+
+        def mask_value(value: Any) -> Any:
+            if isinstance(value, str):
+                if any(value == secret for secret in secret_values):
+                    return "***"
+                masked = value
+                for secret in secret_values:
+                    if len(secret) >= 4:
+                        masked = masked.replace(secret, "***")
+                return masked
+            if isinstance(value, list):
+                return [mask_value(item) for item in value]
+            if isinstance(value, dict):
+                return {key: mask_value(item) for key, item in value.items()}
+            return value
+
         for k, v in extracted.items():
             if (
                 k in known_secrets
                 or _is_secret_key(k)
                 or isinstance(v, str)
-                and any(s == v for s in secret_values if len(s) >= 4)
+                and any(s == v for s in secret_values)
             ):
                 masked[k] = "***"
             else:
-                masked[k] = v
+                masked[k] = mask_value(v)
         return masked
 
     def _mask_assertion_dict(
@@ -259,20 +304,72 @@ class RunService:
         res_dict: dict[str, Any],
         known_secrets: set[str],
         runtime_vars: dict[str, Any],
+        *,
+        sensitive_header: bool = False,
+        contextual_credentials: list[str] | None = None,
     ) -> dict[str, Any]:
         """Mask sensitive strings in assertion result dictionaries."""
-        secret_values = self._get_secret_values(known_secrets, runtime_vars)
+        secret_values = self._get_secret_values(
+            known_secrets, runtime_vars, contextual_credentials
+        )
         cleaned = dict(res_dict)
 
-        if "message" in cleaned and isinstance(cleaned["message"], str):
-            cleaned["message"] = self._mask_text(cleaned["message"], secret_values)
+        if sensitive_header:
+            if cleaned.get("actual") is not None:
+                cleaned["actual"] = "***"
+            if cleaned.get("expected") is not None:
+                cleaned["expected"] = "***"
+            cleaned["message"] = "Sensitive header assertion evaluated."
+            return cleaned
 
-        for field_name in ("actual", "expected"):
-            val = cleaned.get(field_name)
-            if isinstance(val, str):
-                cleaned[field_name] = self._mask_text(val, secret_values)
+        def mask_nested(value: Any) -> Any:
+            if isinstance(value, str):
+                return self._mask_text(value, secret_values)
+            if isinstance(value, list):
+                return [mask_nested(item) for item in value]
+            if isinstance(value, dict):
+                return {key: mask_nested(item) for key, item in value.items()}
+            return value
+
+        for key, value in cleaned.items():
+            cleaned[key] = mask_nested(value)
 
         return cleaned
+
+    def _mask_response_preview(self, body: str, secret_values: list[str]) -> str:
+        """Build a separate public preview while retaining the raw response."""
+        if not body:
+            return ""
+        try:
+            value = json.loads(body)
+        except (TypeError, ValueError):
+            return self._mask_text(body, secret_values)[:4096]
+
+        def mask_value(item: Any) -> Any:
+            if isinstance(item, dict):
+                return {
+                    key: "***" if is_sensitive_header_name(key) else mask_value(child)
+                    for key, child in item.items()
+                }
+            if isinstance(item, list):
+                return [mask_value(child) for child in item]
+            if isinstance(item, str):
+                if any(item == secret for secret in secret_values):
+                    return "***"
+                masked = item
+                for secret in secret_values:
+                    if len(secret) >= 4:
+                        masked = masked.replace(secret, "***")
+                return masked
+            return item
+
+        try:
+            preview = json.dumps(
+                mask_value(value), ensure_ascii=False, separators=(",", ":")
+            )
+        except (TypeError, ValueError, RecursionError):
+            return "[response preview suppressed]"
+        return preview[:4096]
 
     def _resolve_policy(
         self, safety_policy: ExecutionSafetyPolicy | None, allow_mutation: bool | None
@@ -307,6 +404,7 @@ class RunService:
         *,
         on_progress: Callable[[int, int, str], None] | None = None,
         should_abort: Callable[[], bool] | None = None,
+        capture_observer: Any | None = None,
     ) -> RunResult:
         """Execute a test collection across environments and parameter datasets.
 
@@ -412,6 +510,15 @@ class RunService:
                 if _is_secret_key(k):
                     known_secrets.add(k)
 
+            contextual_credentials: list[str] = []
+
+            def secret_values(
+                secrets=known_secrets,
+                variables=runtime_vars,
+                contextual=contextual_credentials,
+            ) -> list[str]:
+                return self._get_secret_values(secrets, variables, contextual)
+
             failed_chain_variables: set[str] = set()
 
             for test_def in tests_to_run:
@@ -435,7 +542,12 @@ class RunService:
                                 if hasattr(test_def.request.method, "value")
                                 else test_def.request.method
                             ),
-                            url=test_def.request.url,
+                            url=self._mask_url(
+                                test_def.request.url,
+                                known_secrets,
+                                runtime_vars,
+                                contextual_credentials,
+                            ),
                             status_code=None,
                             elapsed_ms=None,
                             request_headers={},
@@ -470,7 +582,12 @@ class RunService:
                             status=CaseStatus.SKIPPED,
                             verified=False,
                             method=str(test_def.request.method),
-                            url=test_def.request.url,
+                            url=self._mask_url(
+                                test_def.request.url,
+                                known_secrets,
+                                runtime_vars,
+                                contextual_credentials,
+                            ),
                             status_code=None,
                             elapsed_ms=None,
                             request_headers={},
@@ -524,7 +641,10 @@ class RunService:
                             verified=False,
                             method=str(test_def.request.method),
                             url=self._mask_url(
-                                test_def.request.url, known_secrets, runtime_vars
+                                test_def.request.url,
+                                known_secrets,
+                                runtime_vars,
+                                contextual_credentials,
                             ),
                             status_code=None,
                             elapsed_ms=None,
@@ -556,6 +676,28 @@ class RunService:
                     corr_id = self._correlation_id_generator()
                     http_request.headers["X-Correlation-ID"] = corr_id
 
+                active_auth = http_request.auth
+                credentials = [
+                    value
+                    for name, value in http_request.headers.items()
+                    if is_sensitive_header_name(name, _header_api_key_name(active_auth))
+                    and isinstance(value, str)
+                    and value
+                ]
+                if isinstance(active_auth, (BearerAuth, BasicAuth)):
+                    credentials.extend(
+                        value
+                        for value in (
+                            getattr(active_auth, "token", None),
+                            getattr(active_auth, "password", None),
+                        )
+                        if isinstance(value, str) and value
+                    )
+                elif isinstance(active_auth, ApiKeyAuth) and active_auth.value:
+                    credentials.append(active_auth.value)
+                contextual_credentials.extend(credentials)
+                contextual_credentials[:] = list(dict.fromkeys(contextual_credentials))
+
                 # 4.35. Execution safety policy evaluation
                 permit = effective_safety.evaluate(
                     test_def=test_def,
@@ -575,7 +717,10 @@ class RunService:
                             if hasattr(http_request.method, "value")
                             else str(http_request.method),
                             url=self._mask_url(
-                                http_request.url, known_secrets, runtime_vars
+                                http_request.url,
+                                known_secrets,
+                                runtime_vars,
+                                contextual_credentials,
                             ),
                             status_code=None,
                             elapsed_ms=None,
@@ -583,6 +728,8 @@ class RunService:
                                 http_request.headers,
                                 known_secrets,
                                 runtime_vars,
+                                http_request.auth,
+                                contextual_credentials,
                             ),
                             response_headers={},
                             assertion_results=[],
@@ -597,18 +744,38 @@ class RunService:
                     continue
 
                 # 4.4. Execute HTTP Request via RequestExecutor
-                try:
-                    response = self._executor.execute(
-                        http_request,
-                        safety_policy=effective_safety,
-                        environment=environment or runtime_env,
+                if should_abort is not None and should_abort():
+                    raise JobCanceledError("Job cancellation requested")
+                generated_correlation_id = existing_corr is None
+                capture_token = (
+                    capture_observer.before_dispatch(
+                        test_name=test_def.name,
+                        module=test_def.module,
+                        row_index=row_index,
+                        request=http_request,
+                        generated_correlation_id=generated_correlation_id,
                     )
+                    if capture_observer is not None
+                    else None
+                )
+                try:
+                    execute_options = {
+                        "safety_policy": effective_safety,
+                        "environment": environment or runtime_env,
+                    }
+                    if should_abort is not None and isinstance(
+                        self._executor, RequestExecutor
+                    ):
+                        execute_options["should_abort"] = should_abort
+                    response = self._executor.execute(http_request, **execute_options)
                 except JobCanceledError:
+                    if capture_observer is not None:
+                        capture_observer.discard(capture_token)
                     raise
                 except Exception as exc:
-                    sanitized_err = self._mask_text(
-                        str(exc), self._get_secret_values(known_secrets, runtime_vars)
-                    )
+                    if capture_observer is not None:
+                        capture_observer.discard(capture_token)
+                    sanitized_err = self._mask_text(str(exc), secret_values())
                     dispatch_evidence = getattr(exc, DISPATCH_ATTEMPTED_ATTRIBUTE, None)
                     record_case(
                         test_def,
@@ -622,12 +789,19 @@ class RunService:
                             if hasattr(http_request.method, "value")
                             else str(http_request.method),
                             url=self._mask_url(
-                                http_request.url, known_secrets, runtime_vars
+                                http_request.url,
+                                known_secrets,
+                                runtime_vars,
+                                contextual_credentials,
                             ),
                             status_code=None,
                             elapsed_ms=None,
                             request_headers=self._mask_headers(
-                                http_request.headers, known_secrets, runtime_vars
+                                http_request.headers,
+                                known_secrets,
+                                runtime_vars,
+                                http_request.auth,
+                                contextual_credentials,
                             ),
                             response_headers={},
                             assertion_results=[],
@@ -645,6 +819,36 @@ class RunService:
                         ),
                     )
                     continue
+
+                if capture_observer is not None:
+                    capture_observer.after_response(capture_token, response)
+
+                response_credentials = [
+                    value
+                    for name, value in (
+                        *http_request.headers.items(),
+                        *response.headers.items(),
+                    )
+                    if is_sensitive_header_name(
+                        name, _header_api_key_name(http_request.auth)
+                    )
+                    and isinstance(value, str)
+                    and value
+                ]
+                auth = http_request.auth
+                if isinstance(auth, (BearerAuth, BasicAuth)):
+                    contextual_credentials.extend(
+                        value
+                        for value in (
+                            getattr(auth, "token", None),
+                            getattr(auth, "password", None),
+                        )
+                        if isinstance(value, str) and value
+                    )
+                elif isinstance(auth, ApiKeyAuth) and auth.value:
+                    response_credentials.append(auth.value)
+                contextual_credentials.extend(response_credentials)
+                contextual_credentials[:] = list(dict.fromkeys(contextual_credentials))
 
                 # 4.5. Assertion Evaluation
                 assertion_summary = self._assertion_engine.evaluate(
@@ -689,24 +893,44 @@ class RunService:
                     for k, v in extracted_dict.items():
                         runtime_vars[k] = v
                         failed_chain_variables.discard(k)
-                        if _is_secret_key(k) or k in known_secrets:
+                        if (
+                            _is_secret_key(k)
+                            or k in known_secrets
+                            or isinstance(v, str)
+                            and any(v == secret for secret in secret_values())
+                        ):
                             known_secrets.add(k)
 
                 # 4.9. Assemble Masked CaseResult
-                serialized_assertions = [
-                    self._mask_assertion_dict(
-                        r.to_dict() if hasattr(r, "to_dict") else dict(r),
-                        known_secrets,
-                        runtime_vars,
+                serialized_assertions = []
+                for assertion_index, result in enumerate(assertion_summary.results):
+                    rule = (
+                        test_def.assertions[assertion_index]
+                        if assertion_index < len(test_def.assertions)
+                        else {}
                     )
-                    for r in assertion_summary.results
-                ]
+                    header_name = rule.get("name") if isinstance(rule, dict) else None
+                    sensitive_header = isinstance(
+                        header_name, str
+                    ) and is_sensitive_header_name(
+                        header_name, _header_api_key_name(http_request.auth)
+                    )
+                    serialized_assertions.append(
+                        self._mask_assertion_dict(
+                            result.to_dict()
+                            if hasattr(result, "to_dict")
+                            else dict(result),
+                            known_secrets,
+                            runtime_vars,
+                            sensitive_header=sensitive_header,
+                            contextual_credentials=contextual_credentials,
+                        )
+                    )
 
                 resp_body_str = response.body or "" if hasattr(response, "body") else ""
-                masked_body = self._mask_text(
-                    resp_body_str,
-                    self._get_secret_values(known_secrets, runtime_vars),
-                )[:4096]
+                masked_body = self._mask_response_preview(
+                    resp_body_str, secret_values()
+                )
 
                 record_case(
                     test_def,
@@ -724,24 +948,44 @@ class RunService:
                         if hasattr(http_request.method, "value")
                         else str(http_request.method),
                         url=self._mask_url(
-                            http_request.url, known_secrets, runtime_vars
+                            http_request.url,
+                            known_secrets,
+                            runtime_vars,
+                            contextual_credentials,
                         ),
                         status_code=response.status_code,
                         elapsed_ms=response.elapsed_ms,
                         request_headers=self._mask_headers(
-                            http_request.headers, known_secrets, runtime_vars
+                            http_request.headers,
+                            known_secrets,
+                            runtime_vars,
+                            http_request.auth,
+                            contextual_credentials,
                         ),
                         response_headers=self._mask_headers(
-                            response.headers, known_secrets, runtime_vars
+                            response.headers,
+                            known_secrets,
+                            runtime_vars,
+                            http_request.auth,
+                            contextual_credentials,
                         ),
                         assertion_results=serialized_assertions,
                         extracted_variables=self._mask_extracted(
-                            extracted_dict, known_secrets, runtime_vars
+                            extracted_dict,
+                            known_secrets,
+                            runtime_vars,
+                            contextual_credentials,
                         ),
-                        extraction_errors=list(extraction_errors),
+                        extraction_errors=[
+                            self._mask_text(
+                                error,
+                                secret_values(),
+                            )
+                            for error in extraction_errors
+                        ],
                         error_message=self._mask_text(
                             error_message,
-                            self._get_secret_values(known_secrets, runtime_vars),
+                            secret_values(),
                         )
                         if error_message
                         else None,
@@ -883,7 +1127,10 @@ class RunService:
 
             masked_url = self._mask_url(resolved_url, known_secrets, runtime_vars)
             masked_headers = self._mask_headers(
-                test_def.request.headers, known_secrets, runtime_vars
+                test_def.request.headers,
+                known_secrets,
+                runtime_vars,
+                test_def.request.auth,
             )
 
             method_str = (

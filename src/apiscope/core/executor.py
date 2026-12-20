@@ -28,7 +28,10 @@ from apiscope.core.exceptions import (
     NetworkExecutionError,
     RequestTimeoutError,
 )
-from apiscope.core.logging_config import get_logger, redact_sensitive_text
+from apiscope.core.logging_config import (
+    get_logger,
+    redact_sensitive_text,
+)
 from apiscope.core.models import (
     ApiKeyAuth,
     ApiKeyLocation,
@@ -121,14 +124,16 @@ def _sanitize_url(url: str) -> str:
     """Strip sensitive userinfo credentials from URL for logging and error reporting."""
     try:
         parsed = urllib.parse.urlsplit(url)
+        netloc = parsed.netloc
         if parsed.username or parsed.password:
             netloc = parsed.hostname or ""
             if parsed.port:
                 netloc = f"{netloc}:{parsed.port}"
-            return urllib.parse.urlunsplit(
-                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-            )
-        return url
+        query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        safe_query = urllib.parse.urlencode([(key, "***") for key, _value in query])
+        return urllib.parse.urlunsplit(
+            (parsed.scheme, netloc, parsed.path, safe_query, parsed.fragment)
+        )
     except Exception:
         return redact_sensitive_text(url)
 
@@ -442,6 +447,7 @@ class RequestExecutor:
         timeout: float,
         max_retries: int,
         can_retry: bool,
+        should_abort: Callable[[], bool] | None = None,
     ) -> tuple[httpx.Response, float]:
         """Dispatch a single HTTP request hop with transient error retry handling."""
         sanitized_url = _sanitize_url(url)
@@ -453,6 +459,8 @@ class RequestExecutor:
         dispatched_any = False
 
         while attempt < total_attempts:
+            if should_abort is not None and should_abort():
+                raise JobCanceledError("Request execution canceled")
             attempt += 1
             if attempt > 1:
                 self.logger.info(
@@ -503,10 +511,10 @@ class RequestExecutor:
                 # was never sent to the target unless an earlier attempt already was.
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
                 self.logger.warning(
-                    "Connection pool timeout for HTTP %s %s: %s",
+                    "Connection pool timeout for HTTP %s %s (%s)",
                     method,
                     sanitized_url,
-                    exc,
+                    type(exc).__name__,
                 )
                 if can_retry and attempt < total_attempts:
                     self._backoff(attempt)
@@ -524,10 +532,10 @@ class RequestExecutor:
                 dispatched_any = True
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
                 self.logger.warning(
-                    "Timeout executing HTTP %s %s: %s",
+                    "Timeout executing HTTP %s %s (%s)",
                     method,
                     sanitized_url,
-                    exc,
+                    type(exc).__name__,
                 )
                 if can_retry and attempt < total_attempts:
                     self._backoff(attempt)
@@ -568,10 +576,10 @@ class RequestExecutor:
                 dispatched_any = True
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
                 self.logger.warning(
-                    "Network error executing HTTP %s %s: %s",
+                    "Network error executing HTTP %s %s (%s)",
                     method,
                     sanitized_url,
-                    exc,
+                    type(exc).__name__,
                 )
                 if can_retry and attempt < total_attempts:
                     self._backoff(attempt)
@@ -596,6 +604,7 @@ class RequestExecutor:
         request: HttpRequest,
         safety_policy: ExecutionSafetyPolicy | None = None,
         environment: Environment | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> HttpResponse:
         """Execute an HTTP request according to specification and return response model.
 
@@ -617,6 +626,8 @@ class RequestExecutor:
         # Everything rejected before the first transport call proves that no HTTP
         # dispatch occurred, so the evidence marker is set explicitly to False.
         try:
+            if should_abort is not None and should_abort():
+                raise JobCanceledError("Request execution canceled")
             policy = safety_policy if safety_policy is not None else self.safety_policy
             if policy is not None:
                 policy.validate_request(request, environment)
@@ -662,6 +673,7 @@ class RequestExecutor:
             timeout=request.timeout,
             max_retries=max_retries,
             can_retry=can_retry,
+            should_abort=should_abort,
         )
         total_elapsed_ms += hop_elapsed
 
@@ -674,6 +686,8 @@ class RequestExecutor:
             visited_urls = {current_url}
 
             while raw_response.status_code in REDIRECT_STATUS_CODES:
+                if should_abort is not None and should_abort():
+                    raise JobCanceledError("Request execution canceled")
                 location = raw_response.headers.get("Location")
                 if not location:
                     # RFC 7231: 3xx without Location header should be returned as-is
@@ -821,6 +835,7 @@ class RequestExecutor:
                         timeout=request.timeout,
                         max_retries=max_retries,
                         can_retry=hop_can_retry,
+                        should_abort=should_abort,
                     )
                 except Exception as exc:
                     if isinstance(exc, JobCanceledError):

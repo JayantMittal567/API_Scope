@@ -12,6 +12,47 @@ from typing import TextIO
 
 DEFAULT_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 DEFAULT_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+REDACTED_HEADER_VALUE = "***"
+
+
+def is_sensitive_header_name(name: str, custom_api_key_name: str | None = None) -> bool:
+    """Classify credential-bearing HTTP header names without inspecting values."""
+    normalized = name.casefold()
+    compact = normalized.replace("-", "").replace("_", "")
+    credential_form = normalized.replace("-", "_")
+    return (
+        "authorization" in normalized
+        or normalized
+        in {
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+        }
+        or any(
+            marker in credential_form
+            for marker in ("secret", "token", "password", "credential", "passwd")
+        )
+        or "session" in normalized
+        or "apikey" in compact
+        or (
+            custom_api_key_name is not None
+            and normalized == custom_api_key_name.casefold()
+        )
+    )
+
+
+def mask_public_headers(
+    headers: dict[str, object], custom_api_key_name: str | None = None
+) -> dict[str, str]:
+    """Copy HTTP headers while masking values under sensitive header names."""
+    return {
+        name: REDACTED_HEADER_VALUE
+        if is_sensitive_header_name(name, custom_api_key_name)
+        else str(value)
+        for name, value in headers.items()
+    }
+
 
 _REDACTION_PATTERNS: Sequence[tuple[re.Pattern[str], str]] = (
     # Bearer tokens in headers or strings: Bearer <token>

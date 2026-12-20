@@ -985,6 +985,25 @@ def test_campaign_limit_rejects_invalid_values(invalid):
         generate_candidates([exchange], invalid)
 
 
+def test_processed_callback_failure_propagates_without_evaluating_next_candidate():
+    collection, baseline, exchange = _fixture()
+    calls = []
+
+    def fail_callback():
+        calls.append("callback")
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(RuntimeError, match="callback failed"):
+        run_mutation_campaign(
+            collection,
+            baseline,
+            [exchange],
+            max_candidates=10,
+            on_candidate_processed=fail_callback,
+        )
+    assert calls == ["callback"]
+
+
 def test_json_generation_stops_at_limit_before_sibling_copies(monkeypatch):
     import apiscope.trust.mutation_proxy as mutation_proxy
 
