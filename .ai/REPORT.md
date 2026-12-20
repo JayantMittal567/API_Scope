@@ -1,3 +1,21 @@
+# 2026-12-20 — Batch 3B Final Directed Corrections
+- R-01 fixed exact-budget truncation, zero-budget behavior, unique omitted-mutant accounting, partial campaign status and deterministic reason precedence; score denominator remains KILLED + SURVIVED only.
+- R-02 moved contextual URL/body/header evidence comparison to the successful unmutated RunService replay, added environment binding, and tested parameterized auth, row-specific extracted secrets, environment echoes, tampered evidence and zero network use. Timeout uses a controlled monotonic clock.
+- Verification: requested focused gate 259 passed; Ruff check and format check passed; `py_compile` passed; CRLF-aware diff check passed. Deterministic timeout test repeated 20 times. No full suite rerun (per directed scope).
+- Scope limitation: existing RunService public `response_headers` does not mask `X-Api-Key` or `X-Custom-Session`; this pass keeps those values out of mutation reports and does not modify out-of-scope RunService behavior.
+- Files: `src/apiscope/trust/mutation_proxy.py`, `tests/unit/test_mutation_proxy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`; branch/HEAD retained at `feat/step-3-mutation-testing` / `19376f44ed4ae4ca2469e81c709123dad23a8b06`.
+# 2026-12-20 — Batch 3B Consolidated Correctness and Safety Corrections
+- Hardened offline mutation scoring, baseline evidence requalification, ordered prefix replay, request matching, candidate limits, JSON path handling, coherent HTTP mutations, correlation policy, and safe provenance; generation exclusions now expose bounded-depth/work gaps and make scores partial.
+- Added end-to-end regressions for real RunService replay, clean-baseline replay, target-only scoring, request identity, network call counters, timeout/cancellation, limits, evidence failures, and deterministic 8-killed/5-survived scoring.
+- Verification: focused execution/safety/assertion/mutation batch 233 passed, 1 skipped; full `pytest tests -q` 1,186 passed, 1 skipped in 136.72s; Ruff check and format check passed (229 files); compileall and CRLF-aware diff check passed.
+- Files: `src/apiscope/trust/mutation_proxy.py`, `tests/unit/test_mutation_proxy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`; corrected cumulative review archive created outside the repository.
+- Branch/HEAD retained: `feat/step-3-mutation-testing` / `19376f44ed4ae4ca2469e81c709123dad23a8b06`; changes remain unstaged and uncommitted.
+## 2026-12-20 — Batch 3B Offline Mutation Engine
+- Baseline `feat/step-3-mutation-testing` at `19376f44ed4ae4ca2469e81c709123dad23a8b06`; preflight confirmed clean worktree and empty index.
+- Added bounded deterministic status, JSON value/type/structure and eligible-header mutation generation; baseline qualification; ordered exact offline replay through RunService and AssertionEngine; conservative classification and count-weighted Oracle Kill Score.
+- Focused final gate: 267 passed, 1 skipped. Mutation-proxy tests: 16 passed. Full suite: 1,166 passed, 1 skipped in 107.33s. Ruff, format (229 files), compileall and CRLF-aware diff check passed; Windows symlink fixture unavailable.
+- Files: new `src/apiscope/trust/mutation_proxy.py`, new `tests/unit/test_mutation_proxy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Trusted captures are caller-supplied; no live capture or redirect/retry trace acquisition, persistence, web, job, UI, or Batch 3C integration.
+
 # 2026-12-19 - Batch 3A execution safety and result diagnostics
 - Enforced per-hop operation policy and production fencing. Shared explicit-policy and legacy-flag resolution across execution and preview.
 - Added assertion rule validation, evaluator-error counts, independent assertion outcomes and timeout warnings. Failed producers invalidate seeded variables.
