@@ -113,28 +113,46 @@ def load_data_rows(
     except OSError as err:
         raise DefinitionError(f"Cannot read data file '{file_path}': {err}") from err
 
+    return parse_data_rows_content(content, ext, str(file_path))
+
+
+def parse_data_rows_content(
+    content: str | bytes, extension: str, source_name: str
+) -> list[dict[str, Any]]:
+    """Parse data-file bytes already read and validated by a trusted loader."""
+    if isinstance(content, bytes):
+        try:
+            content = content.decode("utf-8-sig")
+        except UnicodeDecodeError as err:
+            raise DefinitionError(f"Cannot decode data file '{source_name}'.") from err
+    ext = extension.lower()
+    if ext not in {".csv", ".json"}:
+        raise DefinitionError(
+            f"Unsupported data file extension '{ext}'. Allowed: .csv, .json"
+        )
+
     # 4. JSON loading
     if ext == ".json":
         try:
             data = json.loads(content)
         except json.JSONDecodeError as err:
             raise DefinitionError(
-                f"Malformed JSON in data file '{file_path}': {err}"
+                f"Malformed JSON in data file '{source_name}': {err}"
             ) from err
 
         if not isinstance(data, list):
             raise DefinitionError(
-                f"JSON data file '{file_path}' must contain a list of objects."
+                f"JSON data file '{source_name}' must contain a list of objects."
             )
         if len(data) == 0:
             raise DefinitionError(
-                f"JSON data file '{file_path}' must contain at least one data row."
+                f"JSON data file '{source_name}' must contain at least one data row."
             )
 
         for idx, item in enumerate(data):
             if not isinstance(item, dict):
                 raise DefinitionError(
-                    f"JSON data file '{file_path}' row {idx} must be a dictionary."
+                    f"JSON data file '{source_name}' row {idx} must be a dictionary."
                 )
 
         if len(data) > MAX_DATA_ROWS:

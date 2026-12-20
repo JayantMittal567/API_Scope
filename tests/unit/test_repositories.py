@@ -597,8 +597,12 @@ def test_concurrent_migration_race_is_tolerated(tmp_path: Path) -> None:
             self._conn = conn
             self._injected = False
 
+        @property
+        def in_transaction(self) -> bool:
+            return self._conn.in_transaction
+
         def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
-            if sql.startswith("ALTER TABLE") and not self._injected:
+            if sql.startswith("ALTER TABLE case_results") and not self._injected:
                 self._injected = True
                 self._conn.execute(sql)
             return self._conn.execute(sql, *args)

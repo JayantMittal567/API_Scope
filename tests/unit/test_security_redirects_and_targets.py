@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from apiscope.cli.main import app
 from apiscope.core.exceptions import (
+    ExecutionSafetyError,
     InvalidRequestError,
     NetworkExecutionError,
 )
@@ -34,10 +35,13 @@ from apiscope.core.executor import (
     parse_target_origin,
 )
 from apiscope.core.models import (
+    ApiKeyAuth,
     BasicAuth,
     HttpMethod,
     HttpRequest,
 )
+from apiscope.core.safety import ExecutionSafetyPolicy
+from apiscope.definitions.environment import Environment
 
 
 class TestTargetAccessPolicyScoping:
@@ -694,3 +698,99 @@ tests:
         with pytest.raises(InvalidRequestError) as exc_meta:
             policy.validate_url("http://169.254.169.254/latest/meta-data")
         assert "disallowed by target access policy" in str(exc_meta.value)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/reset",
+        "/%72eset",
+        "/rE%53Et",
+        "/a%2F..%2Fre%73et",
+        "/tr%69gger",
+        "/%2572eset",
+        "/invalid%2",
+        "/%2525252572eset",
+    ],
+)
+@pytest.mark.parametrize("redirect", [False, True])
+def test_normalized_path_policy_checks_dispatch(path, redirect):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(302, headers={"Location": path})
+
+    base = "https://api.example.com"
+    with (
+        RequestExecutor(transport=httpx.MockTransport(handler)) as executor,
+        pytest.raises(ExecutionSafetyError) as caught,
+    ):
+        executor.execute(
+            HttpRequest(method="GET", url=base + ("/safe" if redirect else path)),
+            ExecutionSafetyPolicy(endpoint_overrides={"/trigger": "DESTRUCTIVE"}),
+        )
+    assert caught.value.dispatch_attempted is redirect
+    assert calls == (["/safe"] if redirect else [])
+
+
+def test_encoded_production_floor_and_conflicting_overrides():
+    policy = ExecutionSafetyPolicy.permissive().clone(
+        endpoint_overrides={"/reset": "READ_ONLY", "/test": "MUTATING"}
+    )
+    assert not policy.evaluate(
+        request=HttpRequest(method="GET", url="https://example.com/%72eset"),
+        environment=Environment(name="prod"),
+    ).permitted
+    assert policy.evaluate(
+        request=HttpRequest(method="GET", url="https://example.com/status")
+    ).permitted
+    conflict = ExecutionSafetyPolicy(
+        endpoint_overrides={"/%72eset": "READ_ONLY", "/reset": "DESTRUCTIVE"}
+    )
+    assert not conflict.evaluate(
+        request=HttpRequest(method="GET", url="https://example.com/%72eset")
+    ).permitted
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "https://other.example.com",
+        "http://api.example.com",
+        "https://api.example.com:8443",
+    ],
+)
+def test_cross_origin_header_credentials_stay_stripped(other):
+    origin = "https://api.example.com"
+    hops = [origin + "/same", other + "/cross", origin + "/return"]
+    observed = []
+
+    def handler(request):
+        observed.append(
+            [
+                header in request.headers
+                for header in ("x-api-test", "proxy-authorization", "cookie")
+            ]
+        )
+        return (
+            httpx.Response(302, headers={"Location": hops[len(observed) - 1]})
+            if len(observed) <= len(hops)
+            else httpx.Response(200)
+        )
+
+    headers = {
+        "x-API-TEST": "dummy",
+        "Proxy-Authorization": "dummy",
+        "Cookie": "test=dummy",
+    }
+    req = HttpRequest(
+        method="GET",
+        url=origin + "/first",
+        auth=ApiKeyAuth(name="X-Api-Test", value="test-key"),
+        headers=headers,
+    )
+    with RequestExecutor(transport=httpx.MockTransport(handler)) as executor:
+        assert executor.execute(req).status_code == 200
+    assert observed == [[True] * 3, [True] * 3, [False] * 3, [False] * 3]
+    assert req.headers == headers and req.auth.value == "test-key"

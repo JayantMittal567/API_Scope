@@ -10,6 +10,8 @@ from typing import Any
 
 import jsonpath_ng
 import jsonschema
+from referencing import Registry, Resource
+from referencing.jsonschema import specification_with
 
 from apiscope.core.assertions.models import AssertionResult
 from apiscope.core.models import HttpResponse
@@ -298,6 +300,20 @@ class HeaderAssertionEvaluator(BaseAssertionEvaluator):
         )
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(value, right[key]) for key, value in left.items()
+        )
+    return left == right
+
+
 class JsonPathAssertionEvaluator(BaseAssertionEvaluator):
     """Evaluates JSONPath expressions against deserialized JSON response bodies."""
 
@@ -330,7 +346,7 @@ class JsonPathAssertionEvaluator(BaseAssertionEvaluator):
 
         try:
             data = response.json()
-        except Exception as err:
+        except ValueError as err:
             return AssertionResult(
                 assertion_type="jsonpath",
                 passed=False,
@@ -346,6 +362,7 @@ class JsonPathAssertionEvaluator(BaseAssertionEvaluator):
             return AssertionResult(
                 assertion_type="jsonpath",
                 passed=False,
+                evaluation_error=True,
                 expected="valid JSONPath expression",
                 actual=path,
                 message=f"Invalid JSONPath expression '{path}': {err}",
@@ -433,7 +450,7 @@ class JsonPathAssertionEvaluator(BaseAssertionEvaluator):
         # 1. Equality check
         if "equals" in rule:
             expected = rule["equals"]
-            if item == expected:
+            if _json_equal(item, expected):
                 return True, ""
             return False, f"Expected {expected!r}, received {item!r}"
 
@@ -445,11 +462,11 @@ class JsonPathAssertionEvaluator(BaseAssertionEvaluator):
                     return True, ""
                 return False, f"Substring {expected!r} not found in {item!r}"
             if isinstance(item, (list, tuple)):
-                if expected in item:
+                if any(_json_equal(element, expected) for element in item):
                     return True, ""
                 return False, f"Element {expected!r} not found in list {item!r}"
             if isinstance(item, dict):
-                if expected in item or str(expected) in item:
+                if str(expected) in item:
                     return True, ""
                 keys_list = list(item.keys())
                 return (
@@ -533,6 +550,62 @@ class JsonPathAssertionEvaluator(BaseAssertionEvaluator):
         )
 
 
+def local_schema_validator(schema: dict[str, Any]) -> Any:
+    """Compile a bounded schema whose references stay within its schema resources."""
+    # Bound the input before metaschema validation or registry crawling. Counting
+    # occurrences also bounds shared/cyclic Python containers from YAML loaders.
+    count = 0
+
+    def check_size(node: Any, depth: int) -> None:
+        nonlocal count
+        count += 1
+        if count > 16384 or depth > 96:
+            raise ValueError("Schema exceeds validation limits")
+        if isinstance(node, (dict, list)):
+            for child in node.values() if isinstance(node, dict) else node:
+                check_size(child, depth + 1)
+
+    check_size(schema, 0)
+    validator_cls = jsonschema.validators.validator_for(
+        schema, default=jsonschema.Draft202012Validator
+    )
+    dialect = schema.get("$schema", jsonschema.Draft202012Validator.META_SCHEMA["$id"])
+    specification = specification_with(dialect)
+    validator_cls.check_schema(schema)
+    root = Resource.from_contents(schema, default_specification=specification)
+    # A fresh registry has no external retrieval callback. Index embedded IDs once.
+    uri = root.id() or ""
+    registry = Registry().with_resource(uri, root).crawl()
+    resolver = registry.resolver(uri)
+    positions = set()
+    references = []
+
+    def inspect(resource, scope, dialect_cls):
+        node = resource.contents
+        positions.add(id(node))
+        if isinstance(node, bool):
+            return
+        if "$schema" in node:
+            specification_with(node["$schema"])
+            dialect_cls = jsonschema.validators.validator_for(node)
+        for keyword in ("$ref", "$dynamicRef", "$recursiveRef"):
+            if keyword in dialect_cls.VALIDATORS and keyword in node:
+                ref = node[keyword]
+                if not isinstance(ref, str) or (ref and not ref.startswith("#")):
+                    raise ValueError("Only in-document schema references are supported")
+                if keyword == "$recursiveRef" and ref != "#":
+                    raise ValueError("Unsupported recursive reference")
+                references.append((scope, ref))
+        for child in resource.subresources():
+            inspect(child, scope.in_subresource(child), dialect_cls)
+
+    inspect(root, resolver, validator_cls)
+    for scope, ref in references:
+        if id(scope.lookup(ref).contents) not in positions:
+            raise ValueError("Reference does not identify an in-document schema")
+    return validator_cls(schema, registry=registry)
+
+
 class JsonSchemaAssertionEvaluator(BaseAssertionEvaluator):
     """Evaluates HTTP response body against a declarative JSON Schema definition."""
 
@@ -554,12 +627,12 @@ class JsonSchemaAssertionEvaluator(BaseAssertionEvaluator):
 
         # 1. Validate the schema structure itself
         try:
-            validator_cls = jsonschema.validators.validator_for(schema)
-            validator_cls.check_schema(schema)
+            validator = local_schema_validator(schema)
         except jsonschema.exceptions.SchemaError as err:
             return AssertionResult(
                 assertion_type="json_schema",
                 passed=False,
+                evaluation_error=True,
                 expected="valid JSON Schema",
                 actual=schema,
                 message=f"Invalid JSON Schema definition: {err.message}",
@@ -568,6 +641,7 @@ class JsonSchemaAssertionEvaluator(BaseAssertionEvaluator):
             return AssertionResult(
                 assertion_type="json_schema",
                 passed=False,
+                evaluation_error=True,
                 expected="valid JSON Schema",
                 actual=schema,
                 message=f"Invalid JSON Schema definition: {err}",
@@ -585,7 +659,7 @@ class JsonSchemaAssertionEvaluator(BaseAssertionEvaluator):
 
         try:
             data = response.json()
-        except Exception as err:
+        except ValueError as err:
             return AssertionResult(
                 assertion_type="json_schema",
                 passed=False,
@@ -595,7 +669,6 @@ class JsonSchemaAssertionEvaluator(BaseAssertionEvaluator):
             )
 
         # 3. Validate response data against schema
-        validator = validator_cls(schema)
         errors = list(validator.iter_errors(data))
         if not errors:
             return AssertionResult(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hmac
 import json
 import logging
@@ -17,7 +18,11 @@ from typing import Any, Literal
 
 from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.config import AppConfig
-from apiscope.core.exceptions import ExecutionSafetyError, PathTraversalError
+from apiscope.core.exceptions import (
+    DefinitionError,
+    ExecutionSafetyError,
+    PathTraversalError,
+)
 from apiscope.core.logging_config import redact_sensitive_text
 from apiscope.core.run_service import RunService
 from apiscope.core.safety import (
@@ -37,10 +42,16 @@ from apiscope.data.repositories import (
 )
 from apiscope.definitions.collection import validate_safe_path
 from apiscope.definitions.environment import Environment, load_environment
+from apiscope.jobs.mutation_inputs import load_mutation_inputs
 from apiscope.orchestration.models import GuidedWorkflowOptions
 from apiscope.orchestration.service import GuidedWorkflowService
 from apiscope.planning.approval_service import PlanningApprovalService
 from apiscope.planning.models import TestPlan
+from apiscope.trust.mutation_proxy import (
+    CaptureLimitError,
+    ReplayCapture,
+    run_mutation_campaign,
+)
 
 logger = logging.getLogger("apiscope.jobs")
 _registry_lock = threading.Lock()
@@ -296,12 +307,13 @@ class JobManager:
     ) -> Callable[[int, int, str], None]:
         last_write = [0.0]
 
-        def report(current: int, total: int, message: str) -> None:
+        def report(current: int, total: int | None, message: str) -> None:
             if self._should_abort(signal):
                 raise JobCanceledError("Job cancellation requested")
             now = time.monotonic()
             if (
                 not persist_every_update
+                and total is not None
                 and total > 50
                 and current != 1
                 and current != total
@@ -456,8 +468,270 @@ class JobManager:
                 job.job_id, signal, persist_every_update=True
             )
             self._execute_guided(job, payload, base, progress, should_abort, signal)
+        elif job.job_type == "mutation_campaign":
+            progress = self._progress_callback(job.job_id, signal)
+            self._execute_mutation(job, payload, base, progress, should_abort, signal)
         else:
             raise ValueError("Unsupported job type")
+
+    def _execute_mutation(self, job, payload, base, progress, should_abort, signal):
+        deadline = time.monotonic() + float(payload["timeout_seconds"])
+        captures = ReplayCapture()
+        service = None
+        baseline_run_id = None
+        qualified = [False]
+        try:
+            inputs = load_mutation_inputs(
+                base,
+                payload["suite_path"],
+                payload.get("env_file"),
+                payload.get("data_file"),
+            )
+            if inputs.manifest != payload.get("input_manifest"):
+                raise ValueError("mutation_inputs_changed")
+            if should_abort():
+                raise JobCanceledError("Job cancellation requested")
+            environment = self._environment(
+                payload.get("environment_name"), inputs.environment
+            )
+            policy = self._authorize(
+                job,
+                environment,
+                payload.get("allow_mutation", False),
+                payload.get("confirm_isolated_env", False),
+            )
+            selected_collection = copy.deepcopy(inputs.collection)
+            selected_collection.test_files = []
+            module_filter = payload.get("module")
+            module_filter = module_filter.strip().casefold() if module_filter else ""
+            tag_filter = {
+                tag.strip().casefold()
+                for tag in (payload.get("tags") or [])
+                if tag.strip()
+            }
+            tags_provided = bool(payload.get("tags"))
+            selected_collection.tests = [
+                item
+                for item in selected_collection.tests
+                if (
+                    not module_filter or item.module.strip().casefold() == module_filter
+                )
+                and (
+                    not tags_provided
+                    or bool(tag_filter)
+                    and any(tag.strip().casefold() in tag_filter for tag in item.tags)
+                )
+            ]
+            if not selected_collection.tests:
+                self._finalize(
+                    "fail",
+                    job.job_id,
+                    "empty_test_selection",
+                    "No tests matched the selected module and tags",
+                    signal,
+                )
+                return
+
+            progress(0, None, "Running baseline suite")
+
+            def baseline_abort() -> bool:
+                return should_abort() or time.monotonic() >= deadline
+
+            service = self._make_service(signal)
+            if time.monotonic() >= deadline:
+                self._finalize(
+                    "fail",
+                    job.job_id,
+                    "baseline_timed_out",
+                    "Baseline exceeded the campaign time budget",
+                    signal,
+                )
+                return
+            baseline = service.run_collection(
+                collection=selected_collection,
+                environment=environment,
+                data_rows=inputs.data_rows,
+                base_dir=base,
+                safety_policy=policy,
+                should_abort=baseline_abort,
+                capture_observer=captures,
+            )
+            if should_abort():
+                raise JobCanceledError("Job cancellation requested")
+            if time.monotonic() >= deadline:
+                self._finalize(
+                    "fail",
+                    job.job_id,
+                    "baseline_timed_out",
+                    "Baseline exceeded the campaign time budget",
+                    signal,
+                )
+                return
+            try:
+                baseline_run_id = self.run_repository_factory(
+                    self._db_manager
+                ).save_run(baseline, baseline.has_warnings)
+            except Exception as exc:
+                self._finalize(
+                    "fail",
+                    job.job_id,
+                    "run_persistence_failed",
+                    _truncate_utf8(redact_sensitive_text(str(exc)), 2048),
+                    signal,
+                    independent=True,
+                )
+                return
+
+            def report_progress(current, total, message):
+                progress(current, total, message)
+
+            progress_total = [0]
+            processed = [0]
+
+            def discover_progress(total: int) -> None:
+                progress_total[0] = total
+                progress(0, total, "Evaluating offline mutants")
+
+            def advance_progress() -> None:
+                processed[0] += 1
+                progress(processed[0], progress_total[0], "Evaluating offline mutants")
+
+            progress(0, None, "Qualifying baseline")
+            report = run_mutation_campaign(
+                selected_collection,
+                baseline,
+                tuple(captures.exchanges),
+                max_candidates=payload["max_candidates"],
+                safety_policy=policy,
+                should_abort=should_abort,
+                environment=environment,
+                data_rows=inputs.data_rows,
+                timeout_seconds=payload["timeout_seconds"],
+                deadline_at=deadline,
+                on_qualified=lambda: qualified.__setitem__(0, True),
+                on_candidates_discovered=discover_progress,
+                on_candidate_processed=advance_progress,
+            )
+            if should_abort():
+                raise JobCanceledError("Job cancellation requested")
+            if not qualified[0]:
+                code = (
+                    "baseline_timed_out"
+                    if time.monotonic() >= deadline
+                    else "baseline_qualification_failed"
+                )
+                self._finalize(
+                    "fail",
+                    job.job_id,
+                    code,
+                    "Baseline did not qualify for mutation testing",
+                    signal,
+                )
+                return
+            report_data = report.to_dict()
+            report_id = str(uuid.uuid4())
+            outcomes = report_data["outcome_counts"]
+            candidate_counts = report_data["candidate_counts"]
+            excluded_counts = outcomes["excluded"]
+            summary = {
+                "mutation_report_id": report_id,
+                "run_id": baseline_run_id,
+                "oracle_kill_score": report_data.get("oracle_kill_score"),
+                "complete": report_data["complete"],
+                "candidate_count": candidate_counts["generated"],
+                "killed_count": outcomes["killed"],
+                "survived_count": outcomes["survived"],
+                "excluded_count": sum(excluded_counts.values()),
+                "reason_code": report_data.get("campaign_reason"),
+            }
+            self._finalize_mutation(
+                job.job_id, report_id, baseline_run_id, report_data, summary, signal
+            )
+        except JobCanceledError:
+            if self.stop_event.is_set():
+                return
+            if signal.is_set():
+                raise
+            if time.monotonic() >= deadline and not qualified[0]:
+                self._finalize(
+                    "fail",
+                    job.job_id,
+                    "baseline_timed_out",
+                    "Baseline exceeded the campaign time budget",
+                    signal,
+                )
+            else:
+                raise
+        except CaptureLimitError as exc:
+            self._finalize(
+                "fail",
+                job.job_id,
+                exc.reason_code,
+                "Baseline capture exceeded a safety limit",
+                signal,
+            )
+        except JobPersistenceError:
+            raise
+        except Exception as exc:
+            code = (
+                "mutation_inputs_invalid"
+                if isinstance(
+                    exc,
+                    (
+                        ValueError,
+                        DefinitionError,
+                        PathTraversalError,
+                        ExecutionSafetyError,
+                    ),
+                )
+                else "mutation_campaign_failed"
+            )
+            message = (
+                "Mutation inputs or authorization are invalid"
+                if code == "mutation_inputs_invalid"
+                else "Mutation campaign failed"
+            )
+            self._finalize("fail", job.job_id, code, message, signal, independent=True)
+        finally:
+            captures.clear()
+            if service is not None:
+                try:
+                    service.close()
+                except Exception as exc:
+                    logger.warning("RunService close failed (%s)", type(exc).__name__)
+
+    def _finalize_mutation(self, job_id, report_id, run_id, report, summary, signal):
+        if signal.is_set():
+            self._finalize("cancel", job_id, None, None, signal)
+            return
+        for delay in (0.0, 0.2, 0.5):
+            if delay:
+                self._interruptible_wait(delay, lambda: signal.is_set())
+            if self.stop_event.is_set():
+                return
+            try:
+                self.repository.complete_mutation_campaign(
+                    job_id, report_id, run_id, report, summary
+                )
+                return
+            except JobStateConflictError:
+                latest = self._get_job_with_retry(job_id)
+                if latest and (latest.status == "CANCELING" or latest.cancel_requested):
+                    signal.set()
+                    self._finalize("cancel", job_id, None, None, signal)
+                    return
+                raise
+            except JobPersistenceError as exc:
+                if not self._is_transient(exc) or delay == 0.5:
+                    self._finalize(
+                        "fail",
+                        job_id,
+                        "mutation_report_persistence_failed",
+                        "Mutation report could not be saved",
+                        signal,
+                        independent=True,
+                    )
+                    return
 
     def _make_service(self, signal: threading.Event) -> RunService:
         def sleep(delay: float) -> None:

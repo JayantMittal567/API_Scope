@@ -6,8 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
+from apiscope.core.executor import RequestExecutor
 from apiscope.core.run_service import RunService
 from apiscope.web import DashboardConfig, create_web_app
 from tests.conftest import AuthenticatedTestClient
@@ -32,7 +34,9 @@ def _suite(tmp_path: Path, method: str = "DELETE") -> Path:
     return suite
 
 
-def _client(tmp_path: Path, *, allow_mutation: bool, executor: MagicMock):
+def _client(
+    tmp_path: Path, *, allow_mutation: bool, executor: MagicMock | RequestExecutor
+):
     cfg = DashboardConfig(
         db_path=tmp_path / "history.db",
         base_dir=tmp_path,
@@ -181,3 +185,27 @@ def test_guided_run_rejects_unexpected_fields(tmp_path: Path) -> None:
             json={"spec_path": "sample_app/openapi.yaml", "extra": True},
         )
     assert response.status_code == 422
+
+
+def test_web_run_checks_redirect_at_dispatch(tmp_path):
+    calls = []
+
+    def redirect(request):
+        calls.append(request.url.path)
+        return httpx.Response(307, headers={"Location": "/reset"})
+
+    with (
+        RequestExecutor(transport=httpx.MockTransport(redirect)) as executor,
+        _client(tmp_path, allow_mutation=True, executor=executor) as client,
+    ):
+        response = client.post(
+            "/api/runs",
+            json={
+                "suite_path": str(_suite(tmp_path, "POST")),
+                "allow_mutation": True,
+                "confirm_isolated_env": True,
+            },
+        )
+    assert response.status_code == 201
+    assert response.json()["error_tests"] == 1
+    assert calls == ["/users/1"]

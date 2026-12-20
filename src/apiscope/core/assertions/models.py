@@ -37,6 +37,7 @@ class AssertionResult:
     actual: Any
     message: str
     diagnostics: dict[str, Any] | None = None
+    evaluation_error: bool = False
 
     @property
     def status(self) -> AssertionStatus:
@@ -47,6 +48,7 @@ class AssertionResult:
         """Convert result into a serializable dictionary representation."""
         data: dict[str, Any] = {
             "assertion_type": self.assertion_type,
+            "evaluation_error": self.evaluation_error,
             "passed": self.passed,
             "status": self.status.value,
             "expected": self.expected,
@@ -82,10 +84,20 @@ class AssertionSummary:
     results: list[AssertionResult] = field(default_factory=list)
     message: str = ""
 
+    @property
+    def error_count(self) -> int:
+        return sum(result.evaluation_error for result in self.results)
+
+    @property
+    def has_evaluation_errors(self) -> bool:
+        return self.error_count > 0
+
     def to_dict(self) -> dict[str, Any]:
         """Convert aggregate summary into a serializable dictionary."""
         return {
             "total": self.total,
+            "error_count": self.error_count,
+            "has_evaluation_errors": self.has_evaluation_errors,
             "passed": self.passed,
             "failed": self.failed,
             "success": self.success,

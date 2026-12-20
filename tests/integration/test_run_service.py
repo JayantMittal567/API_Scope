@@ -11,17 +11,22 @@ import httpx
 import pytest
 
 from apiscope.core.cancellation import JobCanceledError
-from apiscope.core.exceptions import DefinitionError
+from apiscope.core.exceptions import DefinitionError, VariableResolutionError
 from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
+from apiscope.core.models import ApiKeyAuth, BasicAuth, BearerAuth
 from apiscope.core.results import CaseStatus
 from apiscope.core.run_service import RunService
 from apiscope.core.safety import ExecutionSafetyPolicy
+from apiscope.core.variables import VariableResolver
+from apiscope.data.connection import DatabaseManager
+from apiscope.data.repositories import RunRepository
 from apiscope.definitions.collection import TestCollection, load_collection
 from apiscope.definitions.environment import Environment
 from apiscope.definitions.models import (
     TestDefinition,
     TestRequestDefinition,
 )
+from apiscope.trust.mutation_proxy import CaptureLimitError, ReplayCapture
 
 
 def test_three_step_request_chain_passes_and_resolves_types() -> None:
@@ -708,3 +713,669 @@ def test_run_service_nested_list_and_templated_dict_keys() -> None:
     assert len(captured_body) == 1
     assert captured_body[0]["dynamic_key"] == "value"
     assert captured_body[0]["items"] == ["apple", "banana"]
+
+
+@pytest.mark.parametrize(
+    "rules,assertion_passed",
+    [
+        ([{"type": "status", "equals": 200}], True),
+        ([{"type": "status", "equals": 404}], False),
+        ([{"type": "status"}], None),
+        ([], None),
+    ],
+)
+def test_failed_producer_invalidates_seed_and_fresh_producer_restores_it(
+    rules, assertion_passed
+):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(
+            200, json={"id": "fresh"} if request.url.path == "/fresh" else {}
+        )
+
+    ok = [{"type": "status", "equals": 200}]
+
+    def step(path, assertions, extract=False):
+        return TestDefinition(
+            name=path,
+            module="items",
+            request=TestRequestDefinition(
+                method="GET", url="https://api.example.com/" + path
+            ),
+            assertions=assertions,
+            extract={"item_id": "$.id"} if extract else {},
+        )
+
+    cases = [
+        step("missing", rules, True),
+        step("before/{{item_id}}", ok),
+        step("health", ok),
+        step("fresh", ok, True),
+        step("after/{{item_id}}", ok),
+    ]
+    suite = TestCollection(name="recovery", module="items", tests=cases)
+    service = RunService(
+        executor=RequestExecutor(transport=httpx.MockTransport(handler))
+    )
+    run = service.run_collection(
+        suite, environment=Environment(name="test", variables={"item_id": "default"})
+    )
+    assert paths == ["/missing", "/health", "/fresh", "/after/fresh"]
+    assert run.results[0].status == CaseStatus.FAILED
+    assert run.results[0].extraction_errors
+    assert run.results[0].to_dict()["assertion_passed"] is assertion_passed
+    assert run.results[1].status == CaseStatus.SKIPPED
+    assert not run.timed_out
+
+
+@pytest.mark.parametrize("operation", ["dry_run", "run_collection"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_conflicting_legacy_flag_rejected(operation, legacy):
+    suite = load_collection("examples/m4_chaining_suite.yaml")
+    service = RunService()
+    try:
+        with pytest.raises(ValueError, match="conflicts"):
+            getattr(service, operation)(
+                suite,
+                allow_mutation=legacy,
+                safety_policy=ExecutionSafetyPolicy(
+                    allow_mutations=True, allow_destructive=False
+                ),
+            )
+    finally:
+        service.close()
+
+
+def test_duration_exhaustion_sets_serialized_warnings():
+    start = datetime(2026, 12, 18, tzinfo=UTC)
+    late = start.replace(hour=1)
+    ticks = iter([start, start])
+    with RequestExecutor(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200))
+    ) as executor:
+        service = RunService(executor=executor, clock=lambda: next(ticks, late))
+        cases = [
+            TestDefinition(
+                name=str(i),
+                module="core",
+                request=TestRequestDefinition(
+                    method="GET", url="https://api.example.com/ok"
+                ),
+                assertions=[{"type": "status", "equals": 200}],
+            )
+            for i in range(2)
+        ]
+        result = service.run_collection(
+            TestCollection(name="timeout", module="core", tests=cases)
+        )
+    assert result.skipped_tests == 1
+    assert result.to_dict()["timed_out"] and result.has_warnings
+    assert not result.all_passed
+
+
+@pytest.mark.parametrize(
+    "env_name", ["prod", "production", "live", "restricted", "test"]
+)
+def test_matching_explicit_and_legacy_permissions_preserve_environment_fence(env_name):
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"id": 1})
+
+    policy = ExecutionSafetyPolicy(
+        allow_mutations=True,
+        allow_destructive=True,
+        blocked_environments={"restricted"},
+        endpoint_overrides={"/item": "READ_ONLY"},
+    )
+    case = TestDefinition(
+        name="remove",
+        module="core",
+        request=TestRequestDefinition(
+            method="DELETE", url="https://api.example.com/item"
+        ),
+        extract={"id": "$.id"},
+        assertions=[{"type": "status", "equals": 201}],
+    )
+    suite = TestCollection(name="matching", module="core", tests=[case])
+    with RequestExecutor(transport=httpx.MockTransport(handler)) as executor:
+        service = RunService(executor=executor)
+        options = {
+            "safety_policy": policy,
+            "allow_mutation": True,
+            "environment": Environment(name=env_name),
+        }
+        preview = service.dry_run(suite, **options)
+        result = service.run_collection(suite, **options).results[0]
+    assert preview.executable_count == int(env_name == "test")
+    if env_name == "test":
+        assert calls == ["DELETE"] and result.assertion_passed is False
+        assert not result.extraction_errors
+    else:
+        assert calls == [] and result.status == CaseStatus.SKIPPED
+
+
+def test_single_value_extractor_missing_output_invalidates_seed():
+    class MissingExtractor:
+        def extract(self, _response, _expression):
+            return None
+
+    suite = load_collection("examples/m4_chaining_suite.yaml")
+    first = suite.tests[0]
+    with RequestExecutor(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                201, json={"id": 1, "token": "sample", "status": "ACTIVE"}
+            )
+        )
+    ) as executor:
+        result = RunService(
+            executor=executor, extractor=MissingExtractor()
+        ).run_collection(
+            suite,
+            environment=Environment(
+                name="test", variables=dict.fromkeys(first.extract, "seed")
+            ),
+            allow_mutation=True,
+        )
+    assert result.results[0].status == CaseStatus.FAILED
+    assert result.results[0].extraction_errors
+    assert result.results[1].status == CaseStatus.SKIPPED
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        BearerAuth(token="{{credential}}"),
+        ApiKeyAuth(name="X-Key", value="{{credential}}"),
+        BasicAuth(username="{{credential}}", password="{{credential}}"),
+    ],
+)
+def test_auth_dependencies_and_row_isolation(auth):
+    observed = []
+
+    def handler(request):
+        observed.append(request.url.path)
+        if request.url.path.startswith("/fresh/"):
+            return httpx.Response(200, json={"token": request.url.path.split("/")[-1]})
+        if request.url.path == "/authorized":
+            assert request.headers.get("authorization") or request.headers.get("x-key")
+        return httpx.Response(200, json={})
+
+    def case(name, path, authorization=None, extract=False):
+        return TestDefinition(
+            name=name,
+            module="auth",
+            request=TestRequestDefinition(
+                method="GET", url="https://example.com/" + path, auth=authorization
+            ),
+            extract={"credential": "$.token"} if extract else {},
+            assertions=[{"type": "status", "equals": 200}],
+        )
+
+    suite = TestCollection(
+        name="auth",
+        module="auth",
+        tests=[
+            case("undefined", "undefined", auth),
+            case("producer", "missing", extract=True),
+            case("dependent", "dependent", auth),
+            case("independent", "public"),
+            case("recover", "fresh/{{row}}", extract=True),
+            case("authorized", "authorized", auth),
+        ],
+    )
+    with RequestExecutor(transport=httpx.MockTransport(handler)) as executor:
+        service = RunService(executor=executor)
+        preview = service.dry_run(suite)
+        run = service.run_collection(
+            suite, data_rows=[{"row": "dummy-a"}, {"row": "dummy-b"}]
+        )
+    assert "credential" in preview.missing_variables
+    assert observed == [
+        "/missing",
+        "/public",
+        "/fresh/dummy-a",
+        "/authorized",
+        "/missing",
+        "/public",
+        "/fresh/dummy-b",
+        "/authorized",
+    ]
+    for offset in (0, 6):
+        assert run.results[offset].status == CaseStatus.ERROR
+        assert run.results[offset + 2].status == CaseStatus.SKIPPED
+        assert (
+            run.results[offset].dispatch_attempted
+            is run.results[offset + 2].dispatch_attempted
+            is False
+        )
+        assert run.results[offset + 5].status == CaseStatus.PASSED
+
+
+def test_auth_resolution_error_is_sanitized_and_independent_case_runs():
+    class FailingResolver(VariableResolver):
+        def resolve(self, _template, _context):
+            raise VariableResolutionError("sensitive dummy credential")
+
+    cases = [
+        TestDefinition(
+            name=name,
+            module="auth",
+            request=TestRequestDefinition(
+                method="GET", url=f"https://example.com/{name}", auth=auth
+            ),
+            assertions=[{"type": "status", "equals": 200}],
+        )
+        for name, auth in [("first", BearerAuth("dummy")), ("independent", None)]
+    ]
+    calls = []
+    progress = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200)
+
+    with RequestExecutor(transport=httpx.MockTransport(handler)) as executor:
+        result = RunService(
+            executor=executor, resolver=FailingResolver()
+        ).run_collection(
+            TestCollection(name="auth", module="auth", tests=cases),
+            on_progress=lambda current, _total, _message: progress.append(current),
+        )
+    assert calls == ["/independent"] and progress == [1, 2]
+    assert result.results[0].status == CaseStatus.ERROR
+    assert result.results[0].dispatch_attempted is False
+    assert "sensitive dummy credential" not in json.dumps(result.to_dict())
+
+
+def test_sensitive_header_names_are_masked_in_public_and_persisted_run_results(
+    tmp_path,
+):
+    raw_values = {
+        "request_api": "unknown-request-api-sentinel",
+        "request_session": "unknown-request-session-sentinel",
+        "response_api": "unknown-response-api-sentinel",
+        "response_session": "unknown-response-session-sentinel",
+        "response_session_id": "unknown-session-id-sentinel",
+    }
+    sent_requests = []
+
+    def handler(request):
+        sent_requests.append(dict(request.headers))
+        return httpx.Response(
+            200,
+            headers={
+                "X-Api-Key": raw_values["response_api"],
+                "x-CuStOm-SeSsIoN": raw_values["response_session"],
+                "X-Session-Id": raw_values["response_session_id"],
+                "X-Trace": "ordinary-response-value",
+            },
+            json={"ok": True},
+        )
+
+    definition = TestDefinition(
+        "header redaction",
+        "security",
+        TestRequestDefinition(
+            "GET",
+            "https://example.test/resource",
+            headers={
+                "X-Custom-Key": raw_values["request_api"],
+                "X-CUSTOM-SESSION": raw_values["request_session"],
+                "X-Trace": "ordinary-request-value",
+            },
+            auth=ApiKeyAuth("x-custom-key", "custom-auth-sentinel"),
+        ),
+        assertions=[{"type": "status", "equals": 200}],
+    )
+    collection = TestCollection("header-security", "security", tests=[definition])
+    with RequestExecutor(transport=httpx.MockTransport(handler)) as executor:
+        run = RunService(executor=executor).run_collection(collection)
+
+    case = run.results[0]
+    assert case.status == CaseStatus.PASSED
+    assert sent_requests[0]["x-custom-key"] == "custom-auth-sentinel"
+    assert sent_requests[0]["x-custom-session"] == raw_values["request_session"]
+    assert case.request_headers["X-Custom-Key"] == "***"
+    assert case.request_headers["X-CUSTOM-SESSION"] == "***"
+    assert case.request_headers["X-Trace"] == "ordinary-request-value"
+    assert case.response_headers["x-api-key"] == "***"
+    assert case.response_headers["x-custom-session"] == "***"
+    assert case.response_headers["x-session-id"] == "***"
+    assert case.response_headers["x-trace"] == "ordinary-response-value"
+
+    db = DatabaseManager(tmp_path / "headers.db")
+    try:
+        repo = RunRepository(db)
+        repo.save_run(run)
+        # Simulate an older row written before header-name classification.
+        with db.connection() as conn:
+            conn.execute(
+                "UPDATE case_results SET request_headers_json=?, response_headers_json=? WHERE run_id=?",
+                (
+                    json.dumps(
+                        {"X-Api-Key": raw_values["request_api"], "X-Trace": "keep"}
+                    ),
+                    json.dumps(
+                        {
+                            "X-Api-Key": raw_values["response_api"],
+                            "X-Custom-Session": raw_values["response_session"],
+                            "X-Session-Id": raw_values["response_session_id"],
+                            "X-Trace": "keep-response",
+                        }
+                    ),
+                    run.run_id,
+                ),
+            )
+        historical = repo.get_run(run.run_id)
+        assert historical is not None
+        assert historical.results[0].request_headers == {
+            "X-Api-Key": "***",
+            "X-Trace": "keep",
+        }
+        assert historical.results[0].response_headers == {
+            "X-Api-Key": "***",
+            "X-Custom-Session": "***",
+            "X-Session-Id": "***",
+            "X-Trace": "keep-response",
+        }
+        public = json.dumps(historical.to_dict())
+        assert all(value not in public for value in raw_values.values())
+        with db.connection() as conn:
+            stored = conn.execute(
+                "SELECT response_headers_json FROM case_results WHERE run_id=?",
+                (run.run_id,),
+            ).fetchone()[0]
+        assert raw_values["response_api"] in stored
+    finally:
+        db.close()
+
+
+def test_sensitive_custom_api_key_header_is_masked_for_blocked_and_error_cases():
+    definition = TestDefinition(
+        "blocked header redaction",
+        "security",
+        TestRequestDefinition(
+            "POST",
+            "https://example.test/resource",
+            headers={"X-Priv-Key": "custom-header-sentinel", "X-Trace": "safe"},
+            auth=ApiKeyAuth("x-priv-key", "auth-sentinel"),
+        ),
+        assertions=[{"type": "status", "equals": 200}],
+    )
+    collection = TestCollection("header-security", "security", tests=[definition])
+    blocked = RunService(executor=object()).run_collection(collection)
+    assert blocked.results[0].status == CaseStatus.SKIPPED
+    assert blocked.results[0].request_headers["X-Priv-Key"] == "***"
+    assert blocked.results[0].request_headers["X-Trace"] == "safe"
+
+    class FailedExecutor:
+        def execute(self, request, **kwargs):
+            _ = request, kwargs
+            raise RuntimeError("transport failed")
+
+        def close(self):
+            return None
+
+    failed = RunService(executor=FailedExecutor()).run_collection(
+        collection, safety_policy=ExecutionSafetyPolicy.permissive()
+    )
+    assert failed.results[0].status == CaseStatus.ERROR
+    assert failed.results[0].request_headers["X-Priv-Key"] == "***"
+    assert failed.results[0].request_headers["X-Trace"] == "safe"
+
+
+def test_run_service_capture_tracks_rows_correlation_provenance_and_logical_calls():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    collection = TestCollection(
+        name="capture suite",
+        module="capture",
+        tests=[
+            TestDefinition(
+                name="generated correlation",
+                module="capture",
+                request=TestRequestDefinition(
+                    method="GET", url="https://api.example.com/items/{{item}}"
+                ),
+                assertions=[{"type": "status", "equals": 200}],
+            ),
+            TestDefinition(
+                name="caller correlation",
+                module="capture",
+                request=TestRequestDefinition(
+                    method="GET",
+                    url="https://api.example.com/items/{{item}}/detail",
+                    headers={"X-Correlation-ID": "caller-fixed"},
+                ),
+                assertions=[{"type": "status", "equals": 200}],
+            ),
+        ],
+    )
+    capture = ReplayCapture()
+    with RequestExecutor(transport=httpx.MockTransport(handler)) as executor:
+        result = RunService(
+            executor=executor,
+            correlation_id_generator=lambda: "generated-fixed",
+        ).run_collection(
+            collection,
+            data_rows=[{"item": "one"}, {"item": "two"}],
+            capture_observer=capture,
+        )
+
+    assert result.all_passed
+    assert len(calls) == len(capture.exchanges) == 4
+    assert [item.ordinal for item in capture.exchanges] == [0, 1, 2, 3]
+    assert [item.row_index for item in capture.exchanges] == [0, 0, 1, 1]
+    assert [item.generated_correlation_id for item in capture.exchanges] == [
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert capture.exchanges[0].request.headers["X-Correlation-ID"] == "generated-fixed"
+    assert capture.exchanges[1].request.headers["X-Correlation-ID"] == "caller-fixed"
+    capture.clear()
+    assert capture.exchanges == [] and capture.retained_bytes == 0
+
+
+def test_capture_limit_stops_baseline_dispatch_before_next_case():
+    from apiscope.trust.mutation_proxy import MAX_RESPONSE_BYTES
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, text="x" * (MAX_RESPONSE_BYTES + 1))
+
+    collection = TestCollection(
+        name="oversized capture",
+        module="capture",
+        tests=[
+            TestDefinition(
+                name=f"case {index}",
+                module="capture",
+                request=TestRequestDefinition(
+                    method="GET", url=f"https://api.example.com/{index}"
+                ),
+                assertions=[{"type": "status", "equals": 200}],
+            )
+            for index in range(2)
+        ],
+    )
+    capture = ReplayCapture()
+    with (
+        RequestExecutor(transport=httpx.MockTransport(handler)) as executor,
+        pytest.raises(CaptureLimitError, match="capture_response_body_limit"),
+    ):
+        RunService(executor=executor).run_collection(
+            collection, capture_observer=capture
+        )
+    assert len(calls) == 1
+    assert capture.exchanges == []
+    capture.clear()
+
+
+def test_redaction_bookkeeping_preserves_user_variables_and_missing_resolution():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/discover":
+            return httpx.Response(200, headers={"X-Session": "credential-A"})
+        return httpx.Response(200)
+
+    discover = TestDefinition(
+        "discover",
+        "redaction",
+        TestRequestDefinition("GET", "https://example.test/discover"),
+        assertions=[{"type": "status", "equals": 200}],
+    )
+    consume = TestDefinition(
+        "consume",
+        "redaction",
+        TestRequestDefinition("GET", "https://example.test/{{__apiscope_redaction_0}}"),
+        assertions=[{"type": "status", "equals": 200}],
+    )
+    collection = TestCollection("redaction", "redaction", tests=[discover, consume])
+    environment = Environment("test", {"__apiscope_redaction_0": "legitimate-value"})
+    run = RunService(
+        executor=RequestExecutor(transport=httpx.MockTransport(handler))
+    ).run_collection(collection, environment=environment)
+    assert run.total_tests == 2
+    assert requests[-1].url.path == "/legitimate-value"
+    assert len(requests) == 2
+
+    requests.clear()
+    missing = RunService(
+        executor=RequestExecutor(transport=httpx.MockTransport(handler))
+    ).run_collection(TestCollection("missing", "redaction", tests=[consume]))
+    assert missing.results[0].status == CaseStatus.ERROR
+    assert not requests
+
+
+@pytest.mark.parametrize("credential", ["x", "ab", "xyz"])
+def test_short_sensitive_credentials_are_masked_after_evaluation_and_persistence(
+    tmp_path, credential
+):
+    raw_responses = []
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        current = len(requests)
+        response = httpx.Response(
+            200,
+            headers={
+                "X-Session": credential if current == 1 else f"other-{credential}"
+            },
+            json={
+                "credential": credential if current == 1 else f"other-{credential}",
+                "nested": {"echo": credential, "safe": "stable"},
+            },
+        )
+        raw_responses.append(response)
+        return response
+
+    passing = TestDefinition(
+        "passing header",
+        "redaction",
+        TestRequestDefinition("GET", "https://example.test/pass"),
+        extract={
+            "ordinary_alias": "$.credential",
+            "safe_alias": "$.nested.safe",
+        },
+        assertions=[
+            {"type": "header_exists", "name": "X-Session"},
+            {"type": "header_equals", "name": "X-Session", "equals": credential},
+        ],
+    )
+    failing = TestDefinition(
+        "failing header",
+        "redaction",
+        TestRequestDefinition(
+            "GET",
+            "https://example.test/{{ordinary_alias}}",
+            headers={"X-Use": "{{ordinary_alias}}"},
+        ),
+        assertions=[
+            {"type": "header_equals", "name": "X-Session", "equals": "different"}
+        ],
+    )
+    run = RunService(
+        executor=RequestExecutor(transport=httpx.MockTransport(handler))
+    ).run_collection(
+        TestCollection("short-secrets", "redaction", tests=[passing, failing])
+    )
+    assert run.results[0].assertion_passed is True
+    assert run.results[1].assertion_passed is False
+    assert run.results[1].request_headers["X-Use"] == "***"
+    assert run.results[1].assertion_results[0]["actual"] == "***"
+    assert run.results[1].assertion_results[0]["expected"] == "***"
+    assert run.results[0].assertion_results[0]["passed"] is True
+    assert run.results[0].assertion_results[0]["actual"] == "***"
+    assert run.results[0].assertion_results[1]["passed"] is True
+    assert run.results[0].assertion_results[1]["expected"] == "***"
+    assert (
+        run.results[0].assertion_results[1]["message"]
+        == "Sensitive header assertion evaluated."
+    )
+    assert run.results[0].extracted_variables["ordinary_alias"] == "***"
+    assert run.results[0].extracted_variables["safe_alias"] == "stable"
+    assert run.results[1].error_message == "1 of 1 assertions failed"
+    preview = json.loads(run.results[0].response_body)
+    assert preview["credential"] == "***"
+    assert preview["nested"] == {"echo": "***", "safe": "stable"}
+    assert json.loads(run.results[1].response_body)["nested"]["echo"] == "***"
+    assert requests[1].url.path == f"/{credential}"
+    assert raw_responses[0].headers["X-Session"] == credential
+    assert raw_responses[0].json()["credential"] == credential
+
+    database = DatabaseManager(tmp_path / f"short-{len(credential)}.db")
+    try:
+        repository = RunRepository(database)
+        repository.save_run(run)
+        stored = repository.get_run(run.run_id)
+        assert stored is not None
+        assert stored.results[0].assertion_results[0]["actual"] == "***"
+        assert stored.results[0].extracted_variables["ordinary_alias"] == "***"
+        assert stored.results[0].extracted_variables["safe_alias"] == "stable"
+        assert json.loads(stored.results[0].response_body)["credential"] == "***"
+    finally:
+        database.close()
+
+
+def test_contextual_credentials_reset_between_parameter_rows():
+    credential = "row-secret-value"
+
+    def handler(request):
+        if request.url.path == "/first":
+            return httpx.Response(
+                200,
+                headers={"X-Session": credential},
+                json={"echo": credential},
+            )
+        return httpx.Response(200, json={"echo": credential})
+
+    definition = TestDefinition(
+        "row isolation",
+        "redaction",
+        TestRequestDefinition("GET", "https://example.test/{{path}}"),
+        assertions=[{"type": "status", "equals": 200}],
+    )
+    run = RunService(
+        executor=RequestExecutor(transport=httpx.MockTransport(handler))
+    ).run_collection(
+        TestCollection("row-isolation", "redaction", tests=[definition]),
+        data_rows=[{"path": "first"}, {"path": "second"}],
+    )
+    assert json.loads(run.results[0].response_body)["echo"] == "***"
+    assert json.loads(run.results[1].response_body)["echo"] == credential

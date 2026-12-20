@@ -1,3 +1,45 @@
+# ApiScope Batch 3C Final Scoped Repair — 2026-12-20
+- Replaced synthetic redaction runtime variables with per-row contextual credential state; short credentials now receive provenance-aware masking after execution, including sensitive assertion diagnostics and structured previews.
+- Moved qualification progress emission to immediately before campaign execution and made nonempty whitespace-only direct-worker tag filters fail closed.
+- Regressions: user variable preservation/missing resolution, short one-to-three-character credential evidence/persistence and raw chaining, row isolation, qualification-stage observation, and direct worker whitespace tags.
+- Verification: six-file focused gate 176 passed, 1 skipped; final full suite 1,232 passed, 1 skipped in 179.34s; Ruff, format (231 files), compileall, and CRLF-aware diff check passed.
+- Limits: existing Windows symlink test unavailable; synchronous assertion/evaluation work remains cooperatively timed; historical rows remain unchanged.
+
+# ApiScope Batch 3C Consolidated Final Correction — 2026-12-20
+- C3-01–08 corrected immutable selection, shared credential classification/redaction, lifecycle callback boundaries, strict report integrity, bounded input reads, report completeness/progress, and overflow-safe numeric handling.
+- Added regressions for empty selection before dispatch/save/reload, bounded input overflow, unknown-total progress, callback propagation, and consistent report fixtures; focused coverage exercises API, RunService redaction, repository validation, and offline replay.
+- Verification: focused 170 passed, 1 skipped; full suite 1,226 passed, 1 skipped in 172.73s; Ruff passed; format passed (231 files); compileall passed; CRLF-aware diff check passed.
+- Limits: Windows symlink test unavailable; synchronous assertion and evaluation work remains cooperative. Worktree remains unstaged on `feat/step-3-mutation-testing` at `3e64453189418352aa4eb58eacc4b87910857877`.
+
+# ApiScope Batch 3C Final Integration — 2026-12-20
+- Integrated trusted single-invocation RunService capture, immutable hashed inputs, offline-only mutation qualification/evaluation, strict APIs, existing worker/progress/SSE, and Runs report controls.
+- Added atomic mutation-report storage and idempotent pre-worker SQLite job-type migration; baseline run links detach safely, and report retrieval validates bounded strict JSON.
+- Verification: focused 166 passed, 1 skipped; full suite 1,222 passed, 1 skipped; Ruff, format (231 files), compileall, SQL/layering scan, and CRLF-aware diff check passed.
+- Limits: existing Windows symlink fixture unavailable; synchronous assertion/evaluation work remains cooperatively timed; old unknown custom credential headers cannot be retroactively identified; Review ZIP: ApiScope-Step-3C-Review-20261220-171251.zip.
+# 2026-12-20 — Batch 3B Final Directed Corrections
+- R-01 fixed exact-budget truncation, zero-budget behavior, unique omitted-mutant accounting, partial campaign status and deterministic reason precedence; score denominator remains KILLED + SURVIVED only.
+- R-02 moved contextual URL/body/header evidence comparison to the successful unmutated RunService replay, added environment binding, and tested parameterized auth, row-specific extracted secrets, environment echoes, tampered evidence and zero network use. Timeout uses a controlled monotonic clock.
+- Verification: requested focused gate 259 passed; Ruff check and format check passed; `py_compile` passed; CRLF-aware diff check passed. Deterministic timeout test repeated 20 times. No full suite rerun (per directed scope).
+- Scope limitation: existing RunService public `response_headers` does not mask `X-Api-Key` or `X-Custom-Session`; this pass keeps those values out of mutation reports and does not modify out-of-scope RunService behavior.
+- Files: `src/apiscope/trust/mutation_proxy.py`, `tests/unit/test_mutation_proxy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`; branch/HEAD retained at `feat/step-3-mutation-testing` / `19376f44ed4ae4ca2469e81c709123dad23a8b06`.
+# 2026-12-20 — Batch 3B Consolidated Correctness and Safety Corrections
+- Hardened offline mutation scoring, baseline evidence requalification, ordered prefix replay, request matching, candidate limits, JSON path handling, coherent HTTP mutations, correlation policy, and safe provenance; generation exclusions now expose bounded-depth/work gaps and make scores partial.
+- Added end-to-end regressions for real RunService replay, clean-baseline replay, target-only scoring, request identity, network call counters, timeout/cancellation, limits, evidence failures, and deterministic 8-killed/5-survived scoring.
+- Verification: focused execution/safety/assertion/mutation batch 233 passed, 1 skipped; full `pytest tests -q` 1,186 passed, 1 skipped in 136.72s; Ruff check and format check passed (229 files); compileall and CRLF-aware diff check passed.
+- Files: `src/apiscope/trust/mutation_proxy.py`, `tests/unit/test_mutation_proxy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`; corrected cumulative review archive created outside the repository.
+- Branch/HEAD retained: `feat/step-3-mutation-testing` / `19376f44ed4ae4ca2469e81c709123dad23a8b06`; changes remain unstaged and uncommitted.
+## 2026-12-20 — Batch 3B Offline Mutation Engine
+- Baseline `feat/step-3-mutation-testing` at `19376f44ed4ae4ca2469e81c709123dad23a8b06`; preflight confirmed clean worktree and empty index.
+- Added bounded deterministic status, JSON value/type/structure and eligible-header mutation generation; baseline qualification; ordered exact offline replay through RunService and AssertionEngine; conservative classification and count-weighted Oracle Kill Score.
+- Focused final gate: 267 passed, 1 skipped. Mutation-proxy tests: 16 passed. Full suite: 1,166 passed, 1 skipped in 107.33s. Ruff, format (229 files), compileall and CRLF-aware diff check passed; Windows symlink fixture unavailable.
+- Files: new `src/apiscope/trust/mutation_proxy.py`, new `tests/unit/test_mutation_proxy.py`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Trusted captures are caller-supplied; no live capture or redirect/retry trace acquisition, persistence, web, job, UI, or Batch 3C integration.
+
+# 2026-12-19 - Batch 3A execution safety and result diagnostics
+- Enforced per-hop operation policy and production fencing. Shared explicit-policy and legacy-flag resolution across execution and preview.
+- Added assertion rule validation, evaluator-error counts, independent assertion outcomes and timeout warnings. Failed producers invalidate seeded variables.
+- Verified 261 focused tests and 1,098 full-suite tests passed. Each run skipped the existing Windows symlink fixture. Ruff, format, compileall and diff checks passed.
+- Review uses branch feat/step-3-mutation-testing at 9a659ec7d18547b95f03721097663d7e2315269d. All changes are unstaged.
+
 # 2026-12-18 — Phase 2D-3 Consolidated Corrections
 - Fixed live SSE progress updates and guarded dashboard status/progress against stale, malformed, or terminal-regressing events.
 - Applied the guided worker's server/request production floor before persistence; blank environments and mutation requests without confirmation are rejected.
@@ -198,6 +240,12 @@
 - Verification: Ruff passed; format check passed (204 files); healthz focused tests 20 passed; full suite 742 passed in 55.77s.
 - Docker Compose config validation passed; Docker daemon unavailable (`docker info` engine pipe error), so local image build and runtime smoke remain unverified.
 # REPORT.md — Append-Only Execution Log (Newest on Top)
+
+## 2026-12-20 — Batch 3A Consolidated Final Corrections (F-01–F-06)
+- Confirmed branch `feat/step-3-mutation-testing`, baseline HEAD `9a659ec7d18547b95f03721097663d7e2315269d`, and preserved all 16 expected unstaged Batch 3A paths. Existing implementation in the six authorized findings was audited and regression coverage retained/expanded in the cumulative worktree; no Batch 3B/3C work.
+- F-01 bounded path decoding/normalization classifies raw and normalized paths conservatively, including overrides and production fencing; F-02 strips API-key, proxy authorization, authorization, cookies, and auth objects across origins persistently; F-03 JSON equality distinguishes booleans recursively while preserving numeric equality; F-04 request variable discovery includes builder-resolved auth fields with structured skip/error behavior; F-05 schema validation/evaluation uses local-only, bounded, cycle-safe reference handling; F-06 baseline UTF-8 rocket literal matches Git and remains intact.
+- Focused regression gate: 217 passed. Full gate: 1,150 passed, 1 skipped in 154.83s. Existing Windows symlink fixture skipped because symlink creation is unavailable. Ruff check, format check (227 files), compileall, and CRLF-aware diff check passed.
+- Changed worktree includes the existing 15 implementation/test files plus this report and HANDOFF; no staging, commit, push, reset, clean, or stash. Corrected cumulative review ZIP is recorded in HANDOFF.
 
 ## 2026-12-16 — Phase 1A-prep Blocker Fix: Startup Database Initialization (`feat/v1-flagship-prep`)
 - Files changed: `src/apiscope/data/repositories.py` (new `initialize_database()`), `src/apiscope/web/app.py` (FastAPI lifespan), `tests/integration/test_web_healthz.py` (7 new tests), `.ai/REPORT.md`, `.ai/HANDOFF.md`; no other files touched.

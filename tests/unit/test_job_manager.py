@@ -7,11 +7,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.exceptions import ExecutionSafetyError, PathTraversalError
+from apiscope.core.executor import RequestExecutor
 from apiscope.core.results import RunResult
+from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
     JobPersistenceError,
@@ -19,6 +22,7 @@ from apiscope.data.repositories import (
     JobStateConflictError,
 )
 from apiscope.jobs.manager import JobManager, JobManagerState, _truncate_utf8
+from apiscope.jobs.mutation_inputs import load_mutation_inputs
 
 
 def make_manager(tmp_path, manager_type=JobManager, **kwargs):
@@ -63,6 +67,84 @@ def test_manager_starts_once_and_releases_database_guard(tmp_path):
     other.stop()
 
 
+def test_mutation_input_overflow_is_rejected_before_parse(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "suite.yaml").write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+    with pytest.raises(Exception, match="size limit"):
+        load_mutation_inputs(workspace, "suite.yaml", None, None)
+
+
+def test_mutation_progress_accepts_unknown_total(tmp_path):
+    manager, repo = make_manager(tmp_path)
+    job = enqueue(repo)
+    running = repo.claim_next_queued()
+    callback = manager._progress_callback(job.job_id, threading.Event())
+    callback(0, None, "Running baseline suite")
+    latest = repo.get_job(job.job_id)
+    assert running.status == "RUNNING"
+    assert latest.progress_current == 0 and latest.progress_total is None
+    assert latest.progress_message == "Running baseline suite"
+
+
+def test_direct_worker_whitespace_tag_selection_fails_without_baseline_or_report(
+    tmp_path, monkeypatch
+):
+    manager, repo = make_manager(tmp_path)
+    suite_path = manager.cfg.base_dir / "suite.yaml"
+    suite_path.write_text(
+        "name: selection\nmodule: sample\ntests:\n"
+        "  - name: health\n    module: sample\n    tags: [smoke]\n"
+        "    request:\n      method: GET\n      url: https://api.example.com/health\n"
+        "    assertions:\n      - type: status\n        equals: 200\n",
+        encoding="utf-8",
+    )
+    inputs = load_mutation_inputs(manager.cfg.base_dir, "suite.yaml", None, None)
+    payload = {
+        "workspace_ref": "default",
+        "suite_path": "suite.yaml",
+        "tags": ["   "],
+        "max_candidates": 10,
+        "timeout_seconds": 10,
+        "input_manifest": inputs.manifest,
+    }
+    accepted_payload = {**payload, "tags": []}
+    job = repo.create_job(
+        "mutation_campaign",
+        accepted_payload,
+        "READ_ONLY",
+        "session:0123456789abcdef",
+    )
+    running = repo.claim_next_queued()
+    manager._state = JobManagerState.RUNNING
+    service_calls = []
+    run_saves = []
+    monkeypatch.setattr(
+        manager, "_make_service", lambda *_args: service_calls.append(True)
+    )
+    monkeypatch.setattr(
+        manager,
+        "run_repository_factory",
+        lambda *_args: run_saves.append(True),
+    )
+    signal = threading.Event()
+    manager._execute_mutation(
+        running,
+        payload,
+        manager.cfg.base_dir,
+        lambda *_args: None,
+        lambda: False,
+        signal,
+    )
+    latest = repo.get_job(job.job_id)
+    assert latest.status == "FAILED"
+    assert latest.error_code == "empty_test_selection"
+    assert latest.run_id is None
+    assert not service_calls and not run_saves
+    with repo.db_manager.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mutation_reports").fetchone()[0] == 0
+
+
 def test_worker_fifo_single_thread_and_wakeup(tmp_path):
     started = threading.Event()
     both_seen = threading.Event()
@@ -89,6 +171,151 @@ def test_worker_fifo_single_thread_and_wakeup(tmp_path):
     assert both_seen.wait(2)
     assert seen == [first.job_id, second.job_id]
     manager.stop()
+
+
+def test_mutation_cancel_during_baseline_reaches_canceled_terminal_state(tmp_path):
+    manager, repo = make_manager(tmp_path)
+    manager._state = JobManagerState.RUNNING
+    suite_path = manager.cfg.base_dir / "suite.yaml"
+    suite_path.write_text(
+        "name: cancellation suite\nmodule: sample\ntests:\n"
+        "  - name: health\n    module: sample\n    request:\n"
+        "      method: GET\n      url: https://api.example.com/health\n"
+        "    assertions:\n      - type: status\n        equals: 200\n",
+        encoding="utf-8",
+    )
+    inputs = load_mutation_inputs(manager.cfg.base_dir, "suite.yaml", None, None)
+    job = repo.create_job(
+        "mutation_campaign",
+        {
+            "workspace_ref": "default",
+            "suite_path": "suite.yaml",
+            "environment_name": "test",
+            "allow_mutation": False,
+            "confirm_isolated_env": False,
+            "max_candidates": 10,
+            "timeout_seconds": 10,
+            "input_manifest": inputs.manifest,
+        },
+        "READ_ONLY",
+        "session:0123456789abcdef",
+    )
+    running = repo.claim_next_queued()
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingService:
+        def run_collection(self, **_kwargs):
+            entered.set()
+            assert release.wait(2)
+            raise JobCanceledError("baseline interrupted")
+
+        def close(self):
+            return None
+
+    manager.run_service_factory = lambda _sleep: BlockingService()
+    signal = threading.Event()
+    errors = []
+
+    def execute():
+        try:
+            manager._execute_job(running, signal)
+        except Exception as exc:
+            errors.append(exc)
+            manager._handle_job_exception(job.job_id, signal, exc)
+
+    thread = threading.Thread(target=execute)
+    thread.start()
+    assert entered.wait(2)
+    repo.request_cancel(job.job_id)
+    signal.set()
+    release.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], JobCanceledError)
+    assert repo.get_job(job.job_id).status == "CANCELED"
+    assert repo.get_mutation_report("00000000-0000-0000-0000-000000000000") is None
+
+
+def test_mutation_cancel_during_offline_campaign_persists_no_report(
+    tmp_path, monkeypatch
+):
+    import apiscope.jobs.manager as manager_module
+
+    manager, repo = make_manager(tmp_path, poll_interval=0.05)
+    suite_path = manager.cfg.base_dir / "suite.yaml"
+    suite_path.write_text(
+        "name: offline cancellation\nmodule: sample\ntests:\n"
+        "  - name: health\n    module: sample\n    request:\n"
+        "      method: GET\n      url: https://api.example.com/health\n"
+        "    assertions:\n      - type: status\n        equals: 200\n",
+        encoding="utf-8",
+    )
+    inputs = load_mutation_inputs(manager.cfg.base_dir, "suite.yaml", None, None)
+    job = repo.create_job(
+        "mutation_campaign",
+        {
+            "workspace_ref": "default",
+            "suite_path": "suite.yaml",
+            "environment_name": "test",
+            "allow_mutation": False,
+            "confirm_isolated_env": False,
+            "max_candidates": 10,
+            "timeout_seconds": 10,
+            "input_manifest": inputs.manifest,
+        },
+        "READ_ONLY",
+        "session:0123456789abcdef",
+    )
+    requests = []
+    campaign_entered = threading.Event()
+    release_campaign = threading.Event()
+    canceled = threading.Event()
+    original_mark = JobRepository.mark_canceled
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    manager.run_service_factory = lambda sleep: RunService(
+        executor=RequestExecutor(
+            transport=httpx.MockTransport(handler), sleep_func=sleep
+        )
+    )
+
+    def blocked_campaign(*_args, **kwargs):
+        campaign_entered.set()
+        assert release_campaign.wait(3)
+        assert kwargs["should_abort"]()
+        raise JobCanceledError("offline campaign canceled")
+
+    def mark_and_signal(repository, *args, **kwargs):
+        result = original_mark(repository, *args, **kwargs)
+        canceled.set()
+        return result
+
+    monkeypatch.setattr(manager_module, "run_mutation_campaign", blocked_campaign)
+    monkeypatch.setattr(JobRepository, "mark_canceled", mark_and_signal)
+    manager.start()
+    try:
+        manager.notify_new_job()
+        assert campaign_entered.wait(5)
+        manager.cancel_job(job.job_id)
+        release_campaign.set()
+        assert canceled.wait(5)
+        assert repo.get_job(job.job_id).status == "CANCELED"
+        assert len(requests) == 1
+        with repo.db_manager.connection() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM mutation_reports WHERE job_id=?",
+                    (job.job_id,),
+                ).fetchone()[0]
+                == 0
+            )
+    finally:
+        release_campaign.set()
+        manager.stop()
 
 
 def test_lingering_worker_retains_path_guard_until_exit(tmp_path):
@@ -935,3 +1162,37 @@ def test_cancellation_interrupts_terminal_retry_backoff_and_finalizes_once(
     manager._finalize("complete", job.job_id, {}, None, signal)
     assert canceled == [job.job_id]
     assert repo.get_job(job.job_id).status == "CANCELED"
+
+
+def test_suite_job_checks_redirect_at_dispatch(tmp_path):
+    calls = []
+    finalized = threading.Event()
+
+    class ObservedManager(JobManager):
+        def _finalize(self, *args, **kwargs):
+            super()._finalize(*args, **kwargs)
+            finalized.set()
+
+    def redirect(request):
+        calls.append(request.url.path)
+        return httpx.Response(302, headers={"Location": "/reset"})
+
+    with RequestExecutor(transport=httpx.MockTransport(redirect)) as executor:
+        manager, repo = make_manager(
+            tmp_path,
+            ObservedManager,
+            run_service_factory=lambda _sleep: RunService(executor=executor),
+        )
+        (tmp_path / "workspace" / "suite.yaml").write_text(
+            "name: suite\nmodule: core\ntests:\n- name: read\n  module: core\n  request: {method: GET, url: 'https://api.example.com/items'}\n  assertions: [{type: status, equals: 200}]\n",
+            encoding="utf8",
+        )
+        job = enqueue(repo)
+        manager.start()
+        try:
+            manager.notify_new_job()
+            assert finalized.wait(5)
+            assert json.loads(repo.get_job(job.job_id).result_json)["error_tests"] == 1
+            assert calls == ["/items"]
+        finally:
+            manager.stop()

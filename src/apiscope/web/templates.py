@@ -486,6 +486,40 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
     function appendSummary(container, job) {
       const summary = job.result_summary;
       if (summary) {
+        if (summary.mutation_report_id && /^[0-9a-f-]{36}$/i.test(summary.mutation_report_id)) {
+          const link = document.createElement("a");
+          link.href = `/api/mutation-reports/${encodeURIComponent(summary.mutation_report_id)}`;
+          link.textContent = "View mutation report";
+          link.className = "btn btn-secondary btn-sm";
+          link.addEventListener("click", async event => {
+            event.preventDefault();
+            const panel = document.createElement("details");
+            const heading = document.createElement("summary"); heading.textContent = "Mutation report details"; panel.appendChild(heading);
+            const body = document.createElement("div"); body.textContent = "Loading report…"; panel.appendChild(body);
+            container.appendChild(panel);
+            try {
+              const {response,body:report}=await readJson(await apiscopeFetch(link.href));
+              if(!response.ok)throw new Error("Mutation report is unavailable.");
+              body.replaceChildren();
+              const counts=report.outcome_counts||{}; const candidates=report.candidate_counts||{};
+              const overview=document.createElement("p");
+              const scoreValue=typeof report.oracle_kill_score==="number"&&Number.isFinite(report.oracle_kill_score)?`${report.oracle_kill_score}%`:"Not Assessed";
+              overview.textContent=`${candidates.generated||0} candidates generated; ${counts.killed||0} killed, ${counts.survived||0} survived; score ${scoreValue}; ${report.complete?"complete":"partial"}.`;
+              body.appendChild(overview);
+              const reasons=document.createElement("ul");
+              (Array.isArray(report.mutants)?report.mutants:[]).slice(0,100).forEach(mutant=>{
+                const item=document.createElement("li"); item.textContent=`${String(mutant.mutation_id||"")} · ${String(mutant.outcome||"")} · ${String(mutant.reason_code||"")} ${String(mutant.diagnostic||"")}`; reasons.appendChild(item);
+              });
+              if(reasons.childElementCount)body.appendChild(reasons);
+            } catch (_) { body.textContent="Mutation report is unavailable."; }
+          });
+          container.appendChild(link);
+          const score = document.createElement("p");
+          const assessed = typeof summary.oracle_kill_score === "number" && Number.isFinite(summary.oracle_kill_score);
+          score.textContent = `${assessed ? `Oracle Kill Score: ${summary.oracle_kill_score}%` : "Oracle Kill Score: Not Assessed"} · ${summary.complete ? "Complete" : "Partial"} · ${summary.killed_count || 0} killed, ${summary.survived_count || 0} survived, ${summary.excluded_count || 0} excluded.`;
+          container.appendChild(score);
+          if (summary.reason_code) { const reason = document.createElement("p"); reason.textContent = `Reason: ${summary.reason_code}`; container.appendChild(reason); }
+        }
         if (summary.run_id && /^[0-9a-f-]{36}$/i.test(summary.run_id)) {
           const link = document.createElement("a");
           link.href = `/runs/${encodeURIComponent(summary.run_id)}`;
@@ -494,7 +528,7 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
           container.appendChild(link);
         }
         const text = document.createElement("p");
-        text.textContent = summary.overall_status
+        text.textContent = summary.mutation_report_id ? `Generated ${summary.candidate_count || 0} candidates.` : summary.overall_status
           ? `Workflow ${summary.overall_status}; ${summary.warning_count || 0} warnings, ${summary.error_count || 0} errors.`
           : `Tests: ${summary.passed_tests || 0} passed, ${summary.failed_tests || 0} failed, ${summary.error_tests || 0} errors.`;
         container.appendChild(text);
@@ -525,7 +559,7 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
         const heading = document.createElement("div");
         heading.style.cssText = "display:flex;justify-content:space-between;gap:1rem;align-items:center;flex-wrap:wrap";
         const title = document.createElement("strong");
-        title.textContent = `${job.job_type === "suite_run" ? "Suite run" : "Guided preview"} · ${String(job.job_id).slice(0, 8)} · ${job.status}`;
+        title.textContent = `${job.job_type === "suite_run" ? "Suite run" : job.job_type === "mutation_campaign" ? "Mutation campaign" : "Guided preview"} · ${String(job.job_id).slice(0, 8)} · ${job.status}`;
         heading.appendChild(title);
         if (active) {
           const cancel = document.createElement("button"); cancel.type = "button";
@@ -705,6 +739,17 @@ _BASE_TEMPLATE = """<!DOCTYPE html>
         suite_path:form.elements.suite_path.value.trim(),
         env_file:form.elements.env_file.value.trim()||null,
         module:form.elements.module.value.trim()||null
+      },document.getElementById("trigger-msg"));
+    };
+    window.submitMutationBackground=function(){
+      const form=document.getElementById("trigger-form");if(!form)return;
+      submitBackground(document.getElementById("mutation-run-button"),"/api/jobs/mutation-campaign",{
+        suite_path:form.elements.suite_path.value.trim(),env_file:form.elements.env_file.value.trim()||null,
+        module:form.elements.module.value.trim()||null,data_file:form.elements.data_file.value.trim()||null,
+        environment_name:form.elements.environment_name.value.trim()||null,
+        allow_mutation:form.elements.allow_mutation.checked,
+        confirm_isolated_env:form.elements.confirm_isolated_env.checked,
+        max_candidates:Number(form.elements.max_candidates.value),timeout_seconds:Number(form.elements.timeout_seconds.value)
       },document.getElementById("trigger-msg"));
     };
     window.submitGuidedBackground=function(){
@@ -1504,6 +1549,11 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
         <input class="form-input" type="text" id="module-filter" name="module"
                placeholder="e.g. orders">
       </div>
+      <div class="form-group"><label class="form-label" for="data-file">Data File (optional)</label><input class="form-input" id="data-file" name="data_file" type="text"></div>
+      <div class="form-group"><label class="form-label" for="run-environment-name">Environment name</label><input class="form-input" id="run-environment-name" name="environment_name" type="text"></div>
+      <div class="form-group"><label class="form-label" for="max-candidates">Mutation candidates (0–100)</label><input class="form-input" id="max-candidates" name="max_candidates" type="number" min="0" max="100" value="100"></div>
+      <div class="form-group"><label class="form-label" for="mutation-timeout">Mutation time budget (seconds)</label><input class="form-input" id="mutation-timeout" name="timeout_seconds" type="number" min="0.1" max="60" step="0.1" value="60"></div>
+      <div class="form-group"><label><input name="allow_mutation" type="checkbox"> Permit ordinary mutations</label><label><input name="confirm_isolated_env" type="checkbox"> Confirm isolated non-production environment</label></div>
     </div>
     <div style="display:flex; justify-content:space-between; align-items:center;">
       <button type="button" class="btn btn-primary" onclick="submitRun()">
@@ -1512,6 +1562,7 @@ _RUNS_TEMPLATE = """{% extends "base.html" %}
       <button id="background-run-button" type="button" class="btn btn-secondary" onclick="submitSuiteBackground()">
         Run in Background
       </button>
+      <button id="mutation-run-button" type="button" class="btn btn-secondary" onclick="submitMutationBackground()">Run Mutation Campaign</button>
       <div id="trigger-msg" style="font-size:0.9rem; font-weight:500;"></div>
     </div>
   </form>

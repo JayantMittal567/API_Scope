@@ -11,7 +11,10 @@ Covers:
   unverified state, unknown types, malformed rules, immutability (42-52).
 """
 
+import json
 from typing import Any
+
+import pytest
 
 from apiscope.core.assertions import (
     AssertionEngine,
@@ -934,3 +937,143 @@ class TestCustomEvaluatorRegistration:
         assert summary.success is True
         assert summary[0].passed is True
         assert summary[0].assertion_type == "url_prefix"
+
+
+def test_rule_validation_and_mixed_evaluation_errors():
+    class BrokenEvaluator(BaseAssertionEvaluator):
+        def evaluate(self, _rule, _response):
+            raise RuntimeError("broken evaluator")
+
+    engine = AssertionEngine({"broken": BrokenEvaluator()})
+    invalid = [
+        None,
+        {},
+        {"type": "unknown"},
+        {"type": "status", "range": [300, 100]},
+        {"type": "header_equals", "name": "X-Test"},
+        {"type": "max_time_ms", "value": -1},
+        {"type": "jsonpath", "path": "$.name", "regex": "["},
+        {"type": "jsonpath", "path": "$.size", "greater_than": float("nan")},
+        {"type": "schema", "schema": {"type": 123}},
+    ]
+    assert [i["index"] for i in engine.validate_rules(invalid)] == list(
+        range(len(invalid))
+    )
+    rules = [{"type": "status", "equals": 400}, {"type": "broken"}]
+    assert engine.validate_rules(rules) == []
+    summary = engine.evaluate(_make_response(), [*rules, *invalid])
+    assert summary.failed == summary.total == 2 + len(invalid)
+    assert summary["has_evaluation_errors"]
+    assert summary["error_count"] == 1 + len(invalid)
+    assert not summary[0].evaluation_error
+    assert all(r.to_dict()["evaluation_error"] for r in summary.results[1:])
+    assert AssertionResult("status", True, 200, 200, "ok", {}).evaluation_error is False
+
+
+@pytest.mark.parametrize(
+    ("actual", "condition", "expected", "passed"),
+    [
+        (True, "equals", 1, False),
+        (1, "equals", True, False),
+        (False, "equals", 0, False),
+        (0, "equals", False, False),
+        (True, "equals", 1.0, False),
+        (True, "equals", True, True),
+        (1, "equals", 1.0, True),
+        ([1], "contains", True, False),
+        ([{"x": [True]}], "contains", {"x": [1]}, False),
+        ({"a": [[0]]}, "equals", {"a": [[False]]}, False),
+        ({"a": [1, None]}, "equals", {"a": [1.0, None]}, True),
+        (None, "equals", None, True),
+        ("sample", "contains", "amp", True),
+        ({"key": 1}, "contains", "key", True),
+        ({"key": 1}, "contains", [], False),
+    ],
+)
+def test_json_value_comparison(actual, condition, expected, passed):
+    result = AssertionEngine().evaluate(
+        _make_response(body=json.dumps({"v": actual})),
+        [{"type": "jsonpath", "path": "$.v", condition: expected}],
+    )[0]
+    assert result.passed is passed and not result.evaluation_error
+
+
+@pytest.mark.parametrize(
+    ("schema", "data", "valid", "passed"),
+    [
+        (
+            {"definitions": {"n": {"type": "integer"}}, "$ref": "#/definitions/n"},
+            3,
+            True,
+            True,
+        ),
+        (
+            {"definitions": {"n": {"type": "integer"}}, "$ref": "#/definitions/n"},
+            "3",
+            True,
+            False,
+        ),
+        ({"$ref": "#/$defs/missing"}, 0, False, False),
+        (
+            {"properties": {"x": {"$ref": "https://example.invalid/s"}}},
+            {},
+            False,
+            False,
+        ),
+        ({"$ref": "http://example.invalid/s"}, 0, False, False),
+        ({"$ref": "file:///unavailable"}, 0, False, False),
+        ({"$dynamicRef": "https://example.invalid/s"}, 0, False, False),
+        (
+            {
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$recursiveRef": "https://example.invalid/s",
+            },
+            0,
+            False,
+            False,
+        ),
+        (
+            {
+                "properties": {
+                    "node": {
+                        "$id": "node",
+                        "$defs": {"n": {"type": "integer"}},
+                        "$ref": "#/$defs/n",
+                    }
+                }
+            },
+            {"node": 2},
+            True,
+            True,
+        ),
+        (
+            {"type": "object", "properties": {"child": {"$ref": "#"}}},
+            {"child": {}},
+            True,
+            True,
+        ),
+        (
+            {"const": {"$ref": "http://example.invalid/data"}},
+            {"$ref": "http://example.invalid/data"},
+            True,
+            True,
+        ),
+        ({"examples": [{"$ref": "file:///example"}], "type": "integer"}, 1, True, True),
+        ({"type": "bad"}, 1, False, False),
+    ],
+)
+def test_local_schema_resolution(schema, data, valid, passed, monkeypatch):
+    attempts = []
+
+    def forbid(*_args, **_kwargs):
+        attempts.append(True)
+        raise AssertionError("unexpected retrieval")
+
+    monkeypatch.setattr("urllib.request.urlopen", forbid)
+    engine = AssertionEngine()
+    rules = [{"type": "schema", "schema": schema}]
+    assert (not engine.validate_rules(rules)) is valid
+    result = engine.evaluate(_make_response(body=json.dumps(data)), rules)[0]
+    assert result.passed is passed
+    assert result.evaluation_error is (not valid)
+    assert attempts == []

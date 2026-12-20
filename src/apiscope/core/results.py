@@ -53,6 +53,7 @@ class CaseResult:
     response_body: str = ""
     correlation_id: str = ""
     dispatch_attempted: bool | None = None
+    assertion_passed: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to a 100% JSON-serializable dictionary."""
@@ -80,6 +81,7 @@ class CaseResult:
             "response_body": self.response_body,
             "correlation_id": self.correlation_id,
             "dispatch_attempted": self.dispatch_attempted,
+            "assertion_passed": self.assertion_passed,
         }
 
 
@@ -106,11 +108,16 @@ class RunResult:
     results: list[CaseResult]
     has_warnings: bool = False
     blocked_tests: int = 0
+    timed_out: bool = False
 
     @property
     def all_passed(self) -> bool:
         """Return True only if at least one test ran and all tests passed."""
-        return self.total_tests > 0 and self.passed_tests == self.total_tests
+        return (
+            not self.timed_out
+            and self.total_tests > 0
+            and self.passed_tests == self.total_tests
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert run result to a 100% JSON-serializable dictionary."""
@@ -134,6 +141,7 @@ class RunResult:
             "error_tests": self.error_tests,
             "skipped_tests": self.skipped_tests,
             "blocked_tests": self.blocked_tests,
+            "timed_out": self.timed_out,
             "all_passed": self.all_passed,
             "has_warnings": self.has_warnings,
             "results": [r.to_dict() for r in self.results],
