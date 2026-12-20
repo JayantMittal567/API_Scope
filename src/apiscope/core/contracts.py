@@ -4,8 +4,15 @@ Defines structural protocols for request execution, assertion evaluation,
 variable resolution, and response extraction without premature concrete coupling.
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from apiscope.core.safety import ExecutionSafetyPolicy
+    from apiscope.definitions.environment import Environment
+
 
 from apiscope.core.models import HttpRequest, HttpResponse
 
@@ -14,7 +21,12 @@ from apiscope.core.models import HttpRequest, HttpResponse
 class RequestExecutorProtocol(Protocol):
     """Structural protocol for HTTP request execution components."""
 
-    def execute(self, request: HttpRequest) -> HttpResponse:
+    def execute(
+        self,
+        request: HttpRequest,
+        safety_policy: ExecutionSafetyPolicy | None = None,
+        environment: Environment | None = None,
+    ) -> HttpResponse:
         """Execute an HTTP request and return the observed response.
 
         Args:

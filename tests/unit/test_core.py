@@ -566,7 +566,7 @@ class TestSharedProtocols:
         """Verify RequestExecutorProtocol can check conforming classes."""
 
         class ConformingExecutor:
-            def execute(self, _request: HttpRequest) -> HttpResponse:
+            def execute(self, _request: HttpRequest, **_authorization) -> HttpResponse:
                 return HttpResponse(status_code=200)
 
         class NonConformingExecutor:

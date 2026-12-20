@@ -1,3 +1,13 @@
+# Batch 3A - 2026-12-19
+
+The CLI, synchronous web runs and background suite jobs use RunService. It evaluates the test definition and passes the effective policy and environment to RequestExecutor. The executor checks the request and each transformed redirect before dispatch. Preview also checks the resolved request. Explicit policies reject conflicting legacy flags. Built-in production aliases remain enforced when custom blocked environments are supplied.
+
+AssertionEngine.validate_rules returns indexed configuration issues without a response. AssertionSummary exposes evaluator errors. CaseResult.assertion_passed distinguishes assertion outcomes from extraction failures. RunResult.timed_out and has_warnings identify duration exhaustion while preserving skipped cases. Fresh runs expose these diagnostics in JSON. Historical SQLite rows retain their original evidence.
+
+The focused gate passed 261 tests in 43.92s. The complete suite passed 1,098 tests in 204.23s. Each run skipped the existing JobManager symlink test because Windows could not create the fixture. Repository-wide Ruff and formatting (227 files), compileall and git diff --check passed. The Batch 3A archive beside the repository includes modified source, tests, project records, verification commands and file hashes.
+
+Review baseline and HEAD are 9a659ec7d18547b95f03721097663d7e2315269d on feat/step-3-mutation-testing. Changes are unstaged. Batch 3B awaits separate authorization.
+
 # Phase 2C-2 Persistent Planning Approval Integration
 
 ## Current status
@@ -54,6 +64,18 @@
 - Stage 2C-2 remains outstanding. Stage 2C-1 awaits GPT source review and AGY independent audit. No staging, commit, push, reset, clean, or stash operations performed.
 
 # HANDOFF.md
+
+## Batch 3A — Consolidated Final Corrections (2026-12-20)
+
+- **Baseline/state:** Branch `feat/step-3-mutation-testing`, HEAD `9a659ec7d18547b95f03721097663d7e2315269d`. Initial worktree had the expected 16 unstaged Batch 3A paths, empty index and no untracked files. All existing work was preserved; the final worktree remains unstaged.
+- **F-01 — FIXED AND TESTED:** `safety.py` classifies bounded raw, decoded, and normalized path forms, fails closed on malformed/ambiguous encodings, and applies conservative precedence to built-in patterns and normalized overrides. Outbound URLs remain unchanged. Regressions cover encoded characters, mixed case, separators/dot segments, override conflicts, production fencing, and initial/redirect dispatch evidence with MockTransport.
+- **F-02 — FIXED AND TESTED:** `executor.py` strips Authorization, Proxy-Authorization, Cookie, the configured header API-key name, and explicit auth objects on cross-origin hops. Stripping persists through later hops; same-origin auth remains. Tests cover custom mixed-case headers and scheme/port changes without real requests.
+- **F-03 — FIXED AND TESTED:** `evaluators.py` uses recursive JSON-aware equality for equals and array contains. Booleans differ from numbers, numeric int/float equality remains, and strings/object-key containment remains intact. Regression failures are ordinary assertion failures, not evaluator errors.
+- **F-04 — FIXED AND TESTED:** `run_service.py` centralizes variable discovery for URL, headers, params, body, and every auth value interpolated by `TestDefinition.to_http_request()` (Bearer token, API key value, Basic username/password). Failed producers skip dependents, independent missing variables return errors, and request resolution failures are converted narrowly without dispatch. Existing integration regressions cover chaining, recovery, dry-run and row isolation. API-key header names are not interpolated by the request builder and therefore are not treated as variables.
+- **F-05 — FIXED AND TESTED:** `evaluators.py` and `engine.py` share bounded schema compilation and explicit local-only reference inspection. External HTTP/HTTPS/file refs reject before execution; local refs and recursive local schemas are supported, and no retrieval callback exists. Validation/evaluation regressions use a retrieval spy and distinguish malformed schemas from valid-schema response mismatches. External references are intentionally unsupported.
+- **F-06 — FIXED AND TESTED:** Git baseline `tests/unit/test_core.py` contains the original `Hello, World! 🚀` UTF-8 literal; the current file retains it byte-for-byte. The only Batch 3A change in that file is the executor protocol signature regression.
+- **Verification:** Focused requested regression groups: 217 passed. Full `pytest tests -q`: 1,150 passed, 1 skipped in 154.83s. Existing Windows symlink test skipped because symlink creation is unavailable. Ruff check passed; format check passed (227 files); compileall passed; `git -c core.whitespace=cr-at-eol diff --check` passed.
+- **Review archive:** `E:\APIScope\ApiScope-Step-3A-Corrected-Review-20261220-<timestamp>.zip` is created outside the repository and contains all current changed Batch 3A files, notes, baseline, Git state, per-file hashes, verification record, finding map, and limitations. Batch 3B/3C remain unauthorized; stop for GPT/AGY acceptance and explicit human authorization.
 
 ## Historical — Phase 2B-3 Stage B Web Mutation Authorization
 

@@ -5,13 +5,19 @@ methods, declarative body formats, authentication injection, SSRF target validat
 bounded exponential backoff retries, and comprehensive response capture.
 """
 
+from __future__ import annotations
+
 import ipaddress
 import os
 import socket
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from apiscope.definitions.environment import Environment
+
 
 import httpx
 
@@ -585,7 +591,12 @@ class RequestExecutor:
             dispatched_any,
         )
 
-    def execute(self, request: HttpRequest) -> HttpResponse:
+    def execute(
+        self,
+        request: HttpRequest,
+        safety_policy: ExecutionSafetyPolicy | None = None,
+        environment: Environment | None = None,
+    ) -> HttpResponse:
         """Execute an HTTP request according to specification and return response model.
 
         Performs SSRF target validation, credential injection, bounded exponential
@@ -606,8 +617,9 @@ class RequestExecutor:
         # Everything rejected before the first transport call proves that no HTTP
         # dispatch occurred, so the evidence marker is set explicitly to False.
         try:
-            if self.safety_policy is not None:
-                self.safety_policy.validate_request(request)
+            policy = safety_policy if safety_policy is not None else self.safety_policy
+            if policy is not None:
+                policy.validate_request(request, environment)
 
             # Validate initial target URL against security access policy
             self.policy.validate_url(request.url)
@@ -738,10 +750,20 @@ class RequestExecutor:
 
                 # Check same-origin for credential stripping (RFC 7235 Section 2.2)
                 if not _is_same_origin(current_url, resolved_url):
+                    sensitive_headers = {
+                        "authorization",
+                        "proxy-authorization",
+                        "cookie",
+                    }
+                    if (
+                        isinstance(request.auth, ApiKeyAuth)
+                        and request.auth.location == ApiKeyLocation.HEADER
+                    ):
+                        sensitive_headers.add(request.auth.name.lower())
                     current_headers = {
                         k: v
                         for k, v in current_headers.items()
-                        if k.lower() not in {"authorization", "cookie"}
+                        if k.lower() not in sensitive_headers
                     }
                     current_auth = None
 
@@ -780,6 +802,15 @@ class RequestExecutor:
                 hop_can_retry = hop_idempotent or request.retry_non_idempotent
 
                 try:
+                    if policy is not None:
+                        hop = HttpRequest(
+                            method=current_method,
+                            url=current_url,
+                            headers=current_headers,
+                            body=request.body if current_body_kwargs else None,
+                            body_type=request.body_type,
+                        )
+                        policy.validate_request(hop, environment)
                     raw_response, hop_elapsed = self._dispatch_hop(
                         method=current_method,
                         url=current_url,
@@ -818,7 +849,7 @@ class RequestExecutor:
         if not self._external_client:
             self._client.close()
 
-    def __enter__(self) -> "RequestExecutor":
+    def __enter__(self) -> RequestExecutor:
         """Context management entry."""
         return self
 

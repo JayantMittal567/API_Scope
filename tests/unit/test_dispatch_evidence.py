@@ -33,6 +33,7 @@ from apiscope.core.safety import ExecutionSafetyPolicy
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import RunRepository
 from apiscope.definitions.collection import TestCollection
+from apiscope.definitions.environment import Environment
 from apiscope.definitions.models import TestDefinition, TestRequestDefinition
 from apiscope.execution.models import (
     WorkflowExecutionResult,
@@ -309,7 +310,9 @@ class TestRunServiceDispatchEvidence:
         """An exception without a marker must not fabricate dispatch evidence."""
 
         class _UnmarkedExecutor:
-            def execute(self, _request: HttpRequest) -> httpx.Response:
+            def execute(
+                self, _request: HttpRequest, **_authorization
+            ) -> httpx.Response:
                 raise RuntimeError("custom executor failure")
 
         service = RunService(executor=_UnmarkedExecutor())
@@ -637,7 +640,9 @@ class TestWorkflowDispatchEvidence:
         """An exception without a marker must stay unknown, never False."""
 
         class _UnmarkedExecutor:
-            def execute(self, _request: HttpRequest) -> httpx.Response:
+            def execute(
+                self, _request: HttpRequest, **_authorization
+            ) -> httpx.Response:
                 raise RuntimeError("custom executor failure")
 
         service = WorkflowExecutionService(executor=_UnmarkedExecutor())
@@ -813,3 +818,47 @@ class TestRepositoryDispatchEvidence:
 
         assert fetched is not None
         assert fetched.results[0].dispatch_attempted is None
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_redirect_authorizes_transformed_operation(method, code):
+    calls = []
+    checked = []
+
+    class RecordingPolicy(ExecutionSafetyPolicy):
+        def validate_request(self, request, environment=None):
+            checked.append((request.method.value, request.body, environment))
+            super().validate_request(request, environment)
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(code, headers={"Location": "/reset"})
+
+    policy = RecordingPolicy(
+        allow_mutations=method != "GET",
+        allow_destructive=False,
+        endpoint_overrides={"/safe": "MUTATING"} if method == "DELETE" else None,
+    )
+    environment = Environment(name="test")
+    original_body = "payload" if method != "GET" else None
+    executor = RequestExecutor(transport=httpx.MockTransport(handler))
+    with pytest.raises(ExecutionSafetyError) as caught:
+        executor.execute(
+            HttpRequest(
+                method=method, url="https://api.example.com/safe", body=original_body
+            ),
+            policy,
+            environment,
+        )
+    rewritten = code == 303 or (method == "POST" and code in (301, 302))
+    assert checked == [
+        (method, original_body, environment),
+        (
+            "GET" if rewritten else method,
+            None if rewritten else original_body,
+            environment,
+        ),
+    ]
+    assert [r.url.path for r in calls] == ["/safe"]
+    assert caught.value.dispatch_attempted

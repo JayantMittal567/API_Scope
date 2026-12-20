@@ -7,11 +7,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from apiscope.core.cancellation import JobCanceledError
 from apiscope.core.exceptions import ExecutionSafetyError, PathTraversalError
+from apiscope.core.executor import RequestExecutor
 from apiscope.core.results import RunResult
+from apiscope.core.run_service import RunService
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
     JobPersistenceError,
@@ -935,3 +938,37 @@ def test_cancellation_interrupts_terminal_retry_backoff_and_finalizes_once(
     manager._finalize("complete", job.job_id, {}, None, signal)
     assert canceled == [job.job_id]
     assert repo.get_job(job.job_id).status == "CANCELED"
+
+
+def test_suite_job_checks_redirect_at_dispatch(tmp_path):
+    calls = []
+    finalized = threading.Event()
+
+    class ObservedManager(JobManager):
+        def _finalize(self, *args, **kwargs):
+            super()._finalize(*args, **kwargs)
+            finalized.set()
+
+    def redirect(request):
+        calls.append(request.url.path)
+        return httpx.Response(302, headers={"Location": "/reset"})
+
+    with RequestExecutor(transport=httpx.MockTransport(redirect)) as executor:
+        manager, repo = make_manager(
+            tmp_path,
+            ObservedManager,
+            run_service_factory=lambda _sleep: RunService(executor=executor),
+        )
+        (tmp_path / "workspace" / "suite.yaml").write_text(
+            "name: suite\nmodule: core\ntests:\n- name: read\n  module: core\n  request: {method: GET, url: 'https://api.example.com/items'}\n  assertions: [{type: status, equals: 200}]\n",
+            encoding="utf8",
+        )
+        job = enqueue(repo)
+        manager.start()
+        try:
+            manager.notify_new_job()
+            assert finalized.wait(5)
+            assert json.loads(repo.get_job(job.job_id).result_json)["error_tests"] == 1
+            assert calls == ["/items"]
+        finally:
+            manager.stop()

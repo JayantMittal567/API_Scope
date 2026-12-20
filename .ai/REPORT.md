@@ -1,3 +1,9 @@
+# 2026-12-19 - Batch 3A execution safety and result diagnostics
+- Enforced per-hop operation policy and production fencing. Shared explicit-policy and legacy-flag resolution across execution and preview.
+- Added assertion rule validation, evaluator-error counts, independent assertion outcomes and timeout warnings. Failed producers invalidate seeded variables.
+- Verified 261 focused tests and 1,098 full-suite tests passed. Each run skipped the existing Windows symlink fixture. Ruff, format, compileall and diff checks passed.
+- Review uses branch feat/step-3-mutation-testing at 9a659ec7d18547b95f03721097663d7e2315269d. All changes are unstaged.
+
 # 2026-12-18 — Phase 2D-3 Consolidated Corrections
 - Fixed live SSE progress updates and guarded dashboard status/progress against stale, malformed, or terminal-regressing events.
 - Applied the guided worker's server/request production floor before persistence; blank environments and mutation requests without confirmation are rejected.
@@ -198,6 +204,12 @@
 - Verification: Ruff passed; format check passed (204 files); healthz focused tests 20 passed; full suite 742 passed in 55.77s.
 - Docker Compose config validation passed; Docker daemon unavailable (`docker info` engine pipe error), so local image build and runtime smoke remain unverified.
 # REPORT.md — Append-Only Execution Log (Newest on Top)
+
+## 2026-12-20 — Batch 3A Consolidated Final Corrections (F-01–F-06)
+- Confirmed branch `feat/step-3-mutation-testing`, baseline HEAD `9a659ec7d18547b95f03721097663d7e2315269d`, and preserved all 16 expected unstaged Batch 3A paths. Existing implementation in the six authorized findings was audited and regression coverage retained/expanded in the cumulative worktree; no Batch 3B/3C work.
+- F-01 bounded path decoding/normalization classifies raw and normalized paths conservatively, including overrides and production fencing; F-02 strips API-key, proxy authorization, authorization, cookies, and auth objects across origins persistently; F-03 JSON equality distinguishes booleans recursively while preserving numeric equality; F-04 request variable discovery includes builder-resolved auth fields with structured skip/error behavior; F-05 schema validation/evaluation uses local-only, bounded, cycle-safe reference handling; F-06 baseline UTF-8 rocket literal matches Git and remains intact.
+- Focused regression gate: 217 passed. Full gate: 1,150 passed, 1 skipped in 154.83s. Existing Windows symlink fixture skipped because symlink creation is unavailable. Ruff check, format check (227 files), compileall, and CRLF-aware diff check passed.
+- Changed worktree includes the existing 15 implementation/test files plus this report and HANDOFF; no staging, commit, push, reset, clean, or stash. Corrected cumulative review ZIP is recorded in HANDOFF.
 
 ## 2026-12-16 — Phase 1A-prep Blocker Fix: Startup Database Initialization (`feat/v1-flagship-prep`)
 - Files changed: `src/apiscope/data/repositories.py` (new `initialize_database()`), `src/apiscope/web/app.py` (FastAPI lifespan), `tests/integration/test_web_healthz.py` (7 new tests), `.ai/REPORT.md`, `.ai/HANDOFF.md`; no other files touched.

@@ -7,6 +7,8 @@ data mutations against unauthorized, production, or unsuitable target environmen
 
 from __future__ import annotations
 
+import posixpath
+import re
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -58,6 +60,26 @@ class OperationRisk(StrEnum):
     MUTATING = "MUTATING"
     DESTRUCTIVE = "DESTRUCTIVE"
     UNKNOWN = "UNKNOWN"
+
+
+def _classification_paths(url: str) -> set[str] | None:
+    """Inspect bounded server interpretations while preserving the dispatch URL."""
+    paths: set[str] = set()
+    try:
+        path = urllib.parse.urlsplit(url).path.lower()
+        for _ in range(4):
+            if any(ord(char) < 32 or ord(char) == 127 for char in path):
+                return None
+            paths.add(path)
+            paths.add(posixpath.normpath("/" + path.replace("\\", "/").lstrip("/")))
+            if "%" not in path:
+                return paths
+            if re.search(r"%(?![0-9a-f]{2})", path):
+                return None
+            path = urllib.parse.unquote(path, errors="strict").lower()
+    except (ValueError, UnicodeError):
+        return None
+    return None
 
 
 class ExecutionMode(StrEnum):
@@ -191,8 +213,8 @@ class ExecutionSafetyPolicy:
             h.strip().lower()
             for h in (allowed_environments or DEFAULT_NON_PROD_ENVIRONMENTS)
         )
-        self.blocked_environments = frozenset(
-            h.strip().lower() for h in (blocked_environments or PRODUCTION_ENVIRONMENTS)
+        self.blocked_environments = PRODUCTION_ENVIRONMENTS.union(
+            h.strip().lower() for h in (blocked_environments or ())
         )
 
         overrides: dict[str, OperationRisk] = {}
@@ -247,6 +269,22 @@ class ExecutionSafetyPolicy:
         Returns:
             OperationRisk enum value (READ_ONLY, MUTATING, DESTRUCTIVE, or UNKNOWN).
         """
+        paths = _classification_paths(url)
+        if paths is None:
+            return OperationRisk.UNKNOWN
+        risks = {self._path_risk(method, path, tags) for path in paths}
+        for risk in (
+            OperationRisk.UNKNOWN,
+            OperationRisk.DESTRUCTIVE,
+            OperationRisk.MUTATING,
+        ):
+            if risk in risks:
+                return risk
+        return OperationRisk.READ_ONLY
+
+    def _path_risk(
+        self, method: str, path: str, tags: Sequence[str] | None
+    ) -> OperationRisk:
         # 1. Check explicit test tags
         if tags:
             for tag in tags:
@@ -271,22 +309,20 @@ class ExecutionSafetyPolicy:
                 ):
                     return OperationRisk.READ_ONLY
 
-        # 2. Check explicit endpoint overrides
-        if url:
-            try:
-                parsed = urllib.parse.urlsplit(url)
-                path = (parsed.path or "").lower()
-            except Exception:
-                path = url.lower()
-
-            for pattern, override_risk in self.endpoint_overrides.items():
-                if pattern in path or path.startswith(pattern):
-                    return override_risk
-
-            # 3. Check built-in risky endpoint patterns (even on GET)
-            for risky in RISKY_ENDPOINT_PATTERNS:
-                if risky in path or path.endswith(risky):
-                    return OperationRisk.DESTRUCTIVE
+        matches = {
+            risk for pattern, risk in self.endpoint_overrides.items() if pattern in path
+        }
+        if matches:
+            for risk in (
+                OperationRisk.UNKNOWN,
+                OperationRisk.DESTRUCTIVE,
+                OperationRisk.MUTATING,
+                OperationRisk.READ_ONLY,
+            ):
+                if risk in matches:
+                    return risk
+        if any(pattern in path for pattern in RISKY_ENDPOINT_PATTERNS):
+            return OperationRisk.DESTRUCTIVE
 
         # 4. Standard HTTP method classification
         norm_method = (method or "").strip().upper()
@@ -336,6 +372,27 @@ class ExecutionSafetyPolicy:
 
         risk = self.classify_operation(method=method_str, url=url, tags=tags)
 
+        # Production aliases and intrinsic operation risk form a non-overridable floor.
+        if environment is not None:
+            env_name = getattr(environment, "name", "").strip().lower()
+            is_prod = bool(getattr(environment, "is_production", False))
+            if is_prod or env_name in self.blocked_environments:
+                intrinsic = self.read_only().classify_operation(method_str, url)
+                if (
+                    risk == OperationRisk.READ_ONLY
+                    and intrinsic == OperationRisk.READ_ONLY
+                ):
+                    return PolicyEvaluationResult(permitted=True, risk=risk)
+                return PolicyEvaluationResult(
+                    permitted=False,
+                    risk=intrinsic if risk == OperationRisk.READ_ONLY else risk,
+                    reason=(
+                        f"Blocked by execution safety policy: Mutating operation "
+                        f"'{method_str} {url}' cannot execute against designated "
+                        f"production environment '{environment.name}'."
+                    ),
+                )
+
         # 1. READ_ONLY operations are permitted under all policy modes
         if risk == OperationRisk.READ_ONLY:
             return PolicyEvaluationResult(permitted=True, risk=risk)
@@ -351,21 +408,6 @@ class ExecutionSafetyPolicy:
                     "and is blocked under conservative policy."
                 ),
             )
-
-        # 3. Check for production environment fencing
-        if environment is not None:
-            env_name = getattr(environment, "name", "").strip().lower()
-            is_prod = bool(getattr(environment, "is_production", False))
-            if is_prod or env_name in self.blocked_environments:
-                return PolicyEvaluationResult(
-                    permitted=False,
-                    risk=risk,
-                    reason=(
-                        f"Blocked by execution safety policy: Mutating operation "
-                        f"'{method_str} {url}' cannot execute against designated "
-                        f"production environment '{environment.name}'."
-                    ),
-                )
 
         # 4. Check for mutation authorization
         if risk == OperationRisk.DESTRUCTIVE and not self.allow_destructive:

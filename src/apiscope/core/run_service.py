@@ -12,6 +12,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,8 @@ from apiscope.core.contracts import (
 )
 from apiscope.core.exceptions import (
     DefinitionError,
+    InvalidRequestError,
+    VariableResolutionError,
 )
 from apiscope.core.executor import (
     DISPATCH_ATTEMPTED_ATTRIBUTE,
@@ -39,6 +42,7 @@ from apiscope.core.executor import (
 )
 from apiscope.core.extractor import Extractor
 from apiscope.core.logging_config import get_logger, redact_sensitive_text
+from apiscope.core.models import ApiKeyAuth, BasicAuth, BearerAuth
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.core.safety import (
     DryRunReport,
@@ -48,7 +52,11 @@ from apiscope.core.safety import (
 )
 from apiscope.core.variables import VariableResolver
 from apiscope.definitions.environment import Environment
-from apiscope.definitions.models import DefinitionStatus
+from apiscope.definitions.models import (
+    DefinitionStatus,
+    TestDefinition,
+    TestRequestDefinition,
+)
 
 _VARIABLE_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
@@ -87,6 +95,22 @@ def _find_referenced_variables(data: Any) -> set[str]:
     return found
 
 
+def _auth_variables(request: TestRequestDefinition) -> set[str]:
+    auth = request.auth
+    if isinstance(auth, BearerAuth):
+        return _find_referenced_variables(auth.token)
+    if isinstance(auth, ApiKeyAuth):
+        return _find_referenced_variables(auth.value)
+    if isinstance(auth, BasicAuth):
+        return _find_referenced_variables((auth.username, auth.password))
+    return set()
+
+
+def _request_variables(request: TestRequestDefinition) -> set[str]:
+    fields = (request.url, request.headers, request.params, request.body)
+    return _find_referenced_variables(fields) | _auth_variables(request)
+
+
 class RunService:
     """Application service for orchestrating automated API test runs."""
 
@@ -120,9 +144,17 @@ class RunService:
                 the default RequestExecutor so it is not re-loaded from the
                 environment.
         """
+        self._configured_policy = safety_policy or (
+            executor.safety_policy if isinstance(executor, RequestExecutor) else None
+        )
+        self.safety_policy = (
+            self._configured_policy or ExecutionSafetyPolicy.read_only()
+        )
         self._owns_executor = executor is None
         self._executor = (
-            RequestExecutor(config=config, sleep_func=sleep_func)
+            RequestExecutor(
+                config=config, sleep_func=sleep_func, safety_policy=self.safety_policy
+            )
             if executor is None
             else executor
         )
@@ -140,7 +172,6 @@ class RunService:
             lambda: f"corr-{uuid.uuid4().hex[:12]}"
         )
         self._max_run_duration_seconds = max_run_duration_seconds
-        self.safety_policy = safety_policy or ExecutionSafetyPolicy.read_only()
         self.logger = get_logger("apiscope.services.run_service")
 
     def _get_secret_values(
@@ -243,6 +274,24 @@ class RunService:
 
         return cleaned
 
+    def _resolve_policy(
+        self, safety_policy: ExecutionSafetyPolicy | None, allow_mutation: bool | None
+    ) -> ExecutionSafetyPolicy:
+        explicit = safety_policy or self._configured_policy
+        policy = explicit or self.safety_policy
+        if allow_mutation is None:
+            return policy
+        if explicit is not None:
+            if (policy.allow_mutations, policy.allow_destructive) != (
+                allow_mutation,
+                allow_mutation,
+            ):
+                raise ValueError("allow_mutation conflicts with explicit safety_policy")
+            return policy
+        return policy.clone(
+            allow_mutations=allow_mutation, allow_destructive=allow_mutation
+        )
+
     def run_collection(
         self,
         collection: TestCollection,
@@ -324,12 +373,7 @@ class RunService:
         run_id = self._id_generator()
         env_name = environment.name if environment else None
 
-        effective_safety = safety_policy or self.safety_policy
-        if allow_mutation is not None:
-            effective_safety = effective_safety.clone(
-                allow_mutations=allow_mutation,
-                allow_destructive=allow_mutation,
-            )
+        effective_safety = self._resolve_policy(safety_policy, allow_mutation)
 
         # Build execution sequence list
         if data_rows is None:
@@ -338,14 +382,22 @@ class RunService:
             sequences = [(idx, dict(row)) for idx, row in enumerate(data_rows)]
 
         all_case_results: list[CaseResult] = []
+        timed_out = False
         resolved_total = len(tests_to_run) * len(sequences)
 
-        def record_case(result: CaseResult) -> None:
+        def record_case(test_def: TestDefinition, result: CaseResult) -> None:
+            if result.status != CaseStatus.PASSED:
+                for var in test_def.extract:
+                    runtime_vars.pop(var, None)
+                    failed_chain_variables.add(var)
             all_case_results.append(result)
             if on_progress is not None:
                 on_progress(len(all_case_results), resolved_total, result.test_name)
 
         # 4. Execute test sequences with strict row variable isolation
+        auth_variables = {
+            name for test in tests_to_run for name in _auth_variables(test.request)
+        }
         for row_index, row_vars in sequences:
             # Construct fresh runtime variable context for this sequence
             runtime_vars: dict[str, Any] = {}
@@ -353,7 +405,7 @@ class RunService:
                 runtime_vars.update(environment.variables)
             runtime_vars.update(row_vars)
 
-            known_secrets: set[str] = set()
+            known_secrets = auth_variables.copy()
             if environment is not None:
                 known_secrets.update(environment.secrets)
             for k in runtime_vars:
@@ -370,10 +422,8 @@ class RunService:
                     test_def.status == DefinitionStatus.PROPOSED
                     and not include_proposed
                 ):
-                    for var in test_def.extract:
-                        if var not in runtime_vars:
-                            failed_chain_variables.add(var)
                     record_case(
+                        test_def,
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -401,7 +451,7 @@ class RunService:
                             ),
                             row_index=row_index,
                             response_body="",
-                        )
+                        ),
                     )
                     continue
 
@@ -410,10 +460,9 @@ class RunService:
                 if (
                     current_time - started_at
                 ).total_seconds() > self._max_run_duration_seconds:
-                    for var in test_def.extract:
-                        if var not in runtime_vars:
-                            failed_chain_variables.add(var)
+                    timed_out = True
                     record_case(
+                        test_def,
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -435,99 +484,62 @@ class RunService:
                                 f"of {self._max_run_duration_seconds}s"
                             ),
                             row_index=row_index,
-                        )
+                        ),
                     )
                     continue
 
                 # 4.2. Discover variables and check upstream chaining failures
-                needed_vars = (
-                    _find_referenced_variables(test_def.request.url)
-                    | _find_referenced_variables(test_def.request.headers)
-                    | _find_referenced_variables(test_def.request.params)
-                    | _find_referenced_variables(test_def.request.body)
-                )
+                needed_vars = _request_variables(test_def.request)
 
-                missing_vars = [v for v in needed_vars if v not in runtime_vars]
-                if missing_vars:
-                    # Check if missing variable was an upstream extraction failure
-                    chained_missing = [
-                        v for v in missing_vars if v in failed_chain_variables
-                    ]
-                    if chained_missing:
-                        skip_var = chained_missing[0]
-                        for var in test_def.extract:
-                            if var not in runtime_vars:
-                                failed_chain_variables.add(var)
-                        record_case(
-                            CaseResult(
-                                test_name=test_def.name,
-                                module=test_def.module,
-                                tags=list(test_def.tags),
-                                status=CaseStatus.SKIPPED,
-                                verified=False,
-                                method=str(test_def.request.method),
-                                url=self._mask_url(
-                                    test_def.request.url, known_secrets, runtime_vars
-                                ),
-                                status_code=None,
-                                elapsed_ms=None,
-                                request_headers={},
-                                response_headers={},
-                                assertion_results=[],
-                                extracted_variables={},
-                                extraction_errors=[],
-                                error_message=None,
-                                skip_reason=(
-                                    f"Skipped because upstream chained variable "
-                                    f"'{{{{{skip_var}}}}}' was not extracted"
-                                ),
-                                row_index=row_index,
-                            )
+                missing = sorted(needed_vars - runtime_vars.keys())
+                chained = sorted(failed_chain_variables.intersection(missing))
+                skip_reason = None
+                error_message = None
+                if chained:
+                    skip_reason = f"Skipped because upstream chained variable '{{{{{chained[0]}}}}}' was not extracted"
+                elif missing:
+                    error_message = f"Missing required variable: '{missing[0]}'"
+                else:
+                    runtime_env = Environment(
+                        name=env_name or "runtime",
+                        variables=dict(runtime_vars),
+                        secrets=set(known_secrets),
+                    )
+                    try:
+                        http_request = test_def.to_http_request(
+                            environment=runtime_env, resolver=self._resolver
                         )
-                        continue
-                    else:
-                        # Undefined variable not part of failed upstream chain
-                        missing_var = missing_vars[0]
-                        err_msg = f"Missing required variable: '{missing_var}'"
-                        for var in test_def.extract:
-                            if var not in runtime_vars:
-                                failed_chain_variables.add(var)
-                        record_case(
-                            CaseResult(
-                                test_name=test_def.name,
-                                module=test_def.module,
-                                tags=list(test_def.tags),
-                                status=CaseStatus.ERROR,
-                                verified=False,
-                                method=str(test_def.request.method),
-                                url=self._mask_url(
-                                    test_def.request.url, known_secrets, runtime_vars
-                                ),
-                                status_code=None,
-                                elapsed_ms=None,
-                                request_headers={},
-                                response_headers={},
-                                assertion_results=[],
-                                extracted_variables={},
-                                extraction_errors=[],
-                                error_message=err_msg,
-                                skip_reason=None,
-                                row_index=row_index,
-                            )
-                        )
-                        continue
-
-                # 4.3. Convert to HttpRequest with RAW variable context
-                runtime_env = Environment(
-                    name=env_name or "runtime",
-                    variables=dict(runtime_vars),
-                    secrets=set(known_secrets),
-                )
-
-                http_request = test_def.to_http_request(
-                    environment=runtime_env,
-                    resolver=self._resolver,
-                )
+                    except (VariableResolutionError, InvalidRequestError):
+                        error_message = "Unable to resolve request configuration."
+                if skip_reason or error_message:
+                    record_case(
+                        test_def,
+                        CaseResult(
+                            test_name=test_def.name,
+                            module=test_def.module,
+                            tags=list(test_def.tags),
+                            status=CaseStatus.SKIPPED
+                            if skip_reason
+                            else CaseStatus.ERROR,
+                            verified=False,
+                            method=str(test_def.request.method),
+                            url=self._mask_url(
+                                test_def.request.url, known_secrets, runtime_vars
+                            ),
+                            status_code=None,
+                            elapsed_ms=None,
+                            request_headers={},
+                            response_headers={},
+                            assertion_results=[],
+                            extracted_variables={},
+                            extraction_errors=[],
+                            error_message=error_message,
+                            skip_reason=skip_reason,
+                            dispatch_attempted=False,
+                            row_index=row_index,
+                        ),
+                    )
+                    continue
 
                 # Ensure X-Correlation-ID trace header is set (FR-39, NFR-06)
                 existing_corr = next(
@@ -551,10 +563,8 @@ class RunService:
                     environment=environment or runtime_env,
                 )
                 if not permit.permitted:
-                    for var in test_def.extract:
-                        if var not in runtime_vars:
-                            failed_chain_variables.add(var)
                     record_case(
+                        test_def,
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -582,13 +592,17 @@ class RunService:
                             skip_reason=permit.reason,
                             row_index=row_index,
                             correlation_id=corr_id,
-                        )
+                        ),
                     )
                     continue
 
                 # 4.4. Execute HTTP Request via RequestExecutor
                 try:
-                    response = self._executor.execute(http_request)
+                    response = self._executor.execute(
+                        http_request,
+                        safety_policy=effective_safety,
+                        environment=environment or runtime_env,
+                    )
                 except JobCanceledError:
                     raise
                 except Exception as exc:
@@ -596,10 +610,8 @@ class RunService:
                         str(exc), self._get_secret_values(known_secrets, runtime_vars)
                     )
                     dispatch_evidence = getattr(exc, DISPATCH_ATTEMPTED_ATTRIBUTE, None)
-                    for var in test_def.extract:
-                        if var not in runtime_vars:
-                            failed_chain_variables.add(var)
                     record_case(
+                        test_def,
                         CaseResult(
                             test_name=test_def.name,
                             module=test_def.module,
@@ -630,7 +642,7 @@ class RunService:
                                 if dispatch_evidence is None
                                 else bool(dispatch_evidence)
                             ),
-                        )
+                        ),
                     )
                     continue
 
@@ -653,6 +665,10 @@ class RunService:
                         extracted_val = self._extractor.extract(response, v_expr)
                         if extracted_val is not None:
                             extracted_dict[v_name] = extracted_val
+                        else:
+                            extraction_errors.append(
+                                f"No value extracted for variable '{v_name}'"
+                            )
 
                 # 4.7. Outcome Assessment
                 if not assertion_summary.verified:
@@ -672,12 +688,9 @@ class RunService:
                 if status == CaseStatus.PASSED:
                     for k, v in extracted_dict.items():
                         runtime_vars[k] = v
+                        failed_chain_variables.discard(k)
                         if _is_secret_key(k) or k in known_secrets:
                             known_secrets.add(k)
-                else:
-                    for var in test_def.extract:
-                        if var not in runtime_vars:
-                            failed_chain_variables.add(var)
 
                 # 4.9. Assemble Masked CaseResult
                 serialized_assertions = [
@@ -696,12 +709,17 @@ class RunService:
                 )[:4096]
 
                 record_case(
+                    test_def,
                     CaseResult(
                         test_name=test_def.name,
                         module=test_def.module,
                         tags=list(test_def.tags),
                         status=status,
                         verified=assertion_summary.verified,
+                        assertion_passed=assertion_summary.success
+                        if assertion_summary.verified
+                        and not assertion_summary.has_evaluation_errors
+                        else None,
                         method=http_request.method.value
                         if hasattr(http_request.method, "value")
                         else str(http_request.method),
@@ -732,7 +750,7 @@ class RunService:
                         response_body=masked_body,
                         correlation_id=corr_id,
                         dispatch_attempted=True,
-                    )
+                    ),
                 )
 
         # 5. Compile aggregate RunResult
@@ -748,6 +766,7 @@ class RunService:
             1 for r in all_case_results if r.status == CaseStatus.SKIPPED
         )
 
+        timed_out = timed_out or duration_ms > self._max_run_duration_seconds * 1000
         return RunResult(
             run_id=run_id,
             environment_name=env_name,
@@ -760,6 +779,8 @@ class RunService:
             error_tests=error_count,
             skipped_tests=skipped_count,
             results=all_case_results,
+            timed_out=timed_out,
+            has_warnings=timed_out,
         )
 
     def close(self) -> None:
@@ -812,18 +833,15 @@ class RunService:
                 if any(t_tag.strip().lower() in tag_set for t_tag in t.tags)
             ]
 
-        effective_safety = safety_policy or self.safety_policy
-        if allow_mutation is not None:
-            effective_safety = effective_safety.clone(
-                allow_mutations=allow_mutation,
-                allow_destructive=allow_mutation,
-            )
+        effective_safety = self._resolve_policy(safety_policy, allow_mutation)
 
         runtime_vars: dict[str, Any] = {}
         if environment is not None:
             runtime_vars.update(environment.variables)
 
-        known_secrets: set[str] = set()
+        known_secrets = {
+            name for test in tests_to_plan for name in _auth_variables(test.request)
+        }
         if environment is not None:
             known_secrets.update(environment.secrets)
         for k in runtime_vars:
@@ -852,12 +870,7 @@ class RunService:
             else:
                 proposed_count += 1
 
-            needed_vars = (
-                _find_referenced_variables(test_def.request.url)
-                | _find_referenced_variables(test_def.request.headers)
-                | _find_referenced_variables(test_def.request.params)
-                | _find_referenced_variables(test_def.request.body)
-            )
+            needed_vars = _request_variables(test_def.request)
             test_missing = sorted([v for v in needed_vars if v not in runtime_vars])
             all_missing_vars.update(test_missing)
 
@@ -904,11 +917,16 @@ class RunService:
                     "(approve via 'apiscope approve' or pass --include-proposed)"
                 )
             else:
+                preview_request = replace(test_def.request, url=resolved_url)
                 permit = effective_safety.evaluate(
                     test_def=test_def,
-                    request=test_def.request,
+                    request=preview_request,
                     environment=environment,
                 )
+                if permit.permitted:
+                    permit = effective_safety.evaluate(
+                        request=preview_request, environment=environment
+                    )
                 if not permit.permitted:
                     will_execute = False
                     block_reason = permit.reason
