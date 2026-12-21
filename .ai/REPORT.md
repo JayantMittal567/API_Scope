@@ -1,3 +1,26 @@
+# 2026-12-21 — A7 Final AGY Repair Batch
+- Completed remaining A7/AGY repairs across `core/advisor_budget.py`, `generators/ai_generator.py`, `analysis/deep_advisor.py`, `analysis/assistant_service.py`, and `tests/unit/test_a7_deep_advisor.py`: rolling-window folding with single-fold guard on expired unsettled entries, independent per-reservation cancellation, frozen startup budget enforcement, `QuotaFailure` violation/mixed-tool-part rejection, finite non-shortening `Retry-After`/`RetryInfo` cooldowns with single half-open recovery probe and concurrency-safe cooldown preservation, full 8-question bounded evidence (`criterion_id`) & `E0` navigation, strict usage & dispatch accounting, DEL/surrogate/scheme output filtering, local-context cache isolation, exception-safe slot/`_inflight`/probe cleanup with fallback on post-provider errors, and A6 `next_actions` completeness/gate confidence checks aligned to `coverage_status="assessed"|"partial"`.
+- Verification after final edits: `test_a7_deep_advisor.py` + `test_analysis_api.py` (**24 passed**); scoped Ruff check and format check passed (prior 7-file gate before residual 4-fix batch: 90 passed; earlier full suite before directed corrections: 1,326 passed, 1 skipped).
+- Final cumulative review archive `E:\APIScope\ApiScope-Phase-A7-AGY-Final-Review.zip` verified for ZIP integrity, repository parity, baseline diff, metadata, and SHA-256 checksums.
+
+# 2026-12-21 — A7 Directed Correction
+- Fixed mutation projection to reuse A6 validated report counts; captured server advisor configuration at app construction and masked its key representation.
+- Added explicit JSON schema instructions, bounded combined prompt sizing, stricter non-200 provider classification, and retained historical A7 verification results separately.
+- Focused A7/A6/API/provider/planning gate: **84 passed**; scoped Ruff, formatting and CRLF-aware diff checks passed.
+- Earlier full suite (before this correction): 1,326 passed, 1 skipped; no full suite was rerun as directed. Corrected review ZIP details are in the completion response.
+
+# 2026-12-21 — Phase A7 Optional Gemini Deep Analysis
+- Added the authenticated strict deep-analysis POST with unchanged deterministic A6 answer, bounded evidence projection, validated advisory-only Gemini output, safe fallbacks, TTL/LRU cache, shared rolling budget and cooldown.
+- Corrected A6 historical unknown assertion confidence and conservative `next_actions`; added mocked provider, budget, cache, output-validation and authenticated API regressions.
+- Focused A7/A6/API/provider checks: **46 passed**. Full suite: **1,326 passed, 1 skipped in 194.81s** (existing Windows symlink skip); Ruff, 252-file format, compileall and CRLF-aware diff checks passed.
+- Work remains unstaged and uncommitted. Cumulative review ZIP verification details are in the completion response.
+
+# 2026-12-21 — A6 Consolidated Final Corrections
+- Corrected coverage percentages, baseline-missing verdicts, status-consistent gate counts, historical verification, assistant projections/navigation/confidence, corrupt mutation selection, strict selector/policy handling, CLI parity/path safety, and substantive escaped exports.
+- Added behavioral regressions for real A5 coverage/comparison structures, every case-evidence outcome, mutation ambiguity with corrupt siblings, policy parity, Markdown/JSON bounds and injection, CLI exit behavior, and destination path checks.
+- Focused A6/A5 gate: **84 passed**. Final full suite: **1,316 passed, 1 skipped in 196.67s**; Ruff, 249-file format, compileall, and CRLF-aware diff checks passed.
+- Corrected cumulative archive and verified inventory, ZIP integrity, both synthetic log fixtures, and per-file worktree byte parity; no stage, commit, push, reset, stash, or clean.
+
 # 2026-12-21 — A5 Directed Final Acceptance Repairs
 - Fixed latency identity projection and full-scope aggregate statistics; tightened shared blocked/failed evidence, mutation navigation allowlist/size validation, run-list duration/provenance projection, zero-baseline latency verdicts, and bounded operation-only OpenAPI reference processing.
 - Added regressions for exact latency identity and fingerprint secrecy, a 1,001-group tail regression, blocked contradictory evidence and coverage failure classes, corrupt oversized/extra-key navigation with valid sibling isolation, nonfinite run listing, zero baseline, and aggregate reference budget.
@@ -357,3 +380,9 @@
 - Worker revalidates paths and current safety permissions, checks current planning fingerprints/approval storage, isolates guided artifacts, forces offline/no-AI preview, persists bounded summaries and run references, and retries only transient terminal writes.
 - Verification: focused execution/lifespan batch 113 passed; full `pytest tests -q` 1005 passed in 152.82s; Ruff and format checks passed (225 files); compileall and architecture/layering scan passed; CRLF-aware diff check passed. Known run-save/completion crash window and single-process worker limitation are documented in HANDOFF; HTTP job APIs remain Phase 2D-3.
 - Files include new cancellation/suite-loader/jobs modules and manager/lifespan/service tests, plus updates to executor, RunService, GuidedWorkflowService, web app, and this documentation. Original uncommitted Phase 2D-1 files are retained in the cumulative review archive.
+# 2026-12-21 — Phase A6 deterministic analysis
+- Added read-only evidence context, strict quality-gate policy/evaluation, eight fixed Scope Assistant handlers, evidence-linked recommendations, and safe bounded JSON/Markdown renderers.
+- Added authenticated assistant, gate and export endpoints plus `apiscope gate` and `apiscope export-analysis` with structured result codes and workspace-safe no-clobber output.
+- Documented A6 route schemas, selectors, policy semantics, limitations and CLI behavior in `.ai/PHASE_4A_API_CONTRACT.md`.
+- Focused A6/A5 regression gate: 83 passed. Final full suite: 1,315 passed, 1 skipped in 199.95s; Ruff check, 249-file format check, compileall, and CRLF-aware diff check passed.
+- Corrected cumulative review ZIP, per-file hash inventory, ZIP integrity and worktree byte parity are recorded in the completion response; branch/HEAD retained and no stage, commit, push, reset, stash or clean operation was performed.

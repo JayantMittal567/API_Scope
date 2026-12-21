@@ -34,6 +34,7 @@ from pydantic import (
     field_validator,
 )
 
+from apiscope.analysis.deep_advisor import load_config as load_advisor_config
 from apiscope.analysis.health_models import ModuleHealthReport
 from apiscope.analysis.health_service import HealthService
 from apiscope.analysis.silent_failure_service import (
@@ -492,12 +493,39 @@ def create_web_app(
     @app.middleware("http")
     async def analysis_no_store(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path in {"/api/runs", "/api/runs/compare", "/api/coverage"}:
+        analysis_paths = {
+            "/api/runs",
+            "/api/runs/compare",
+            "/api/coverage",
+            "/api/assistant/questions",
+            "/api/assistant/answer",
+            "/api/assistant/deep-analyze",
+            "/api/quality-gate",
+            "/api/analysis/export",
+        }
+        if request.url.path in analysis_paths:
             response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
     @app.exception_handler(RequestValidationError)
-    async def safe_validation_error(_request: Request, exc: RequestValidationError):
+    async def safe_validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path in {
+            "/api/assistant/questions",
+            "/api/assistant/answer",
+            "/api/assistant/deep-analyze",
+            "/api/quality-gate",
+            "/api/analysis/export",
+        }:
+            return JSONResponse(
+                {"detail": {"code": "invalid_request"}},
+                status_code=422,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
         def json_safe(value: Any) -> Any:
             if isinstance(value, float) and not math.isfinite(value):
                 return "[non-finite number]"
@@ -512,7 +540,7 @@ def create_web_app(
         return JSONResponse({"detail": json_safe(exc.errors())}, status_code=422)
 
     app.include_router(create_jobs_router(cfg))
-    app.include_router(create_analysis_router(cfg))
+    app.include_router(create_analysis_router(cfg, load_advisor_config()))
     app.include_router(
         create_suite_router(cfg.base_dir.resolve(), csrf_secret.encode())
     )

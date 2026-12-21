@@ -266,7 +266,30 @@ class LiveHttpLLMProvider(LLMProviderProtocol):
                 f"Unsupported LLM provider: '{self.config.provider}'"
             )
 
+        primary_reservation = None
+        observer = None
         try:
+            # The optional advisor consults this process-local observer at the
+            # provider boundary, so all existing Gemini generation paths count.
+            observer = getattr(self, "usage_observer", None)
+            if observer is None and self.config.provider == "gemini":
+                from apiscope.core.advisor_budget import shared_budget
+
+                observer = shared_budget()
+            if observer is not None and self.config.provider == "gemini":
+                primary_reservation = observer.reserve(
+                    max(
+                        1,
+                        (
+                            len(system_prompt.encode("utf-8"))
+                            + len(user_prompt.encode("utf-8"))
+                        )
+                        // 3,
+                    )
+                    + 1024
+                    + 128,
+                    primary=True,
+                )
             resp = client.post(url, headers=headers, json=payload)
             if len(resp.content) > MAX_LLM_RESPONSE_BYTES:
                 raise DefinitionError(
@@ -288,6 +311,17 @@ class LiveHttpLLMProvider(LLMProviderProtocol):
             resp_json = resp.json()
 
             if self.config.provider == "gemini":
+                usage = resp_json.get("usageMetadata")
+                total_tokens = (
+                    usage.get("totalTokenCount") if isinstance(usage, dict) else None
+                )
+                if observer is not None and primary_reservation is not None:
+                    observer.settle(
+                        primary_reservation,
+                        total_tokens
+                        if type(total_tokens) is int and 0 <= total_tokens <= 10_000_000
+                        else None,
+                    )
                 candidates = resp_json.get("candidates", [])
                 if not candidates or "content" not in candidates[0]:
                     raise NetworkExecutionError(
@@ -326,6 +360,176 @@ class LiveHttpLLMProvider(LLMProviderProtocol):
                 f"Unexpected error communicating with LLM provider: {exc}"
             )
             raise NetworkExecutionError(msg) from exc
+        finally:
+            if observer is not None and primary_reservation is not None:
+                observer.settle(primary_reservation)
+
+    def generate_structured_json(
+        self, system_prompt: str, user_prompt: str, *, max_output_tokens: int = 1024
+    ) -> dict[str, Any]:
+        """Make one bounded Gemini JSON request and return text plus usage metadata."""
+        if self.config.provider != "gemini":
+            raise ConfigurationError("Structured advisor requires Gemini.")
+        if not self.config.api_key or not self.config.api_key.strip():
+            raise ConfigurationError("Gemini API key is unavailable.")
+        url = f"{self.config.base_url.rstrip('/')}/models/{self.config.model}:generateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0,
+                "candidateCount": 1,
+                "maxOutputTokens": max_output_tokens,
+                "responseMimeType": "application/json",
+            },
+        }
+        client = self._custom_client or httpx.Client(
+            transport=self._transport,
+            timeout=httpx.Timeout(connect=5, read=30, write=10, pool=5),
+            follow_redirects=False,
+        )
+        owned = self._custom_client is None
+        try:
+            with client.stream(
+                "POST",
+                url,
+                headers={
+                    "x-goog-api-key": self.config.api_key,
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                follow_redirects=False,
+                timeout=httpx.Timeout(connect=5, read=30, write=10, pool=5),
+            ) as response:
+                if response.status_code != 200:
+                    error = (
+                        "provider_rate_limited"
+                        if response.status_code == 429
+                        else "provider_billing_unavailable"
+                        if response.status_code == 402
+                        else "provider_error"
+                    )
+                    retry_after = response.headers.get("Retry-After")
+                    # Read only a small structured error prefix; never return it.
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        body.extend(chunk[: 4096 - len(body)])
+                        if len(body) >= 4096:
+                            break
+                    retry_delay = None
+                    try:
+                        parsed = json.loads(body)
+                        error_info = parsed.get("error", {})
+                        reason = str(error_info.get("status", "")).upper()
+                        message = str(error_info.get("message", "")).upper()
+                        retry_delay = None
+                        for detail in error_info.get("details", []):
+                            if isinstance(detail, dict) and str(
+                                detail.get("@type", "")
+                            ).endswith("RetryInfo"):
+                                retry_delay = detail.get("retryDelay")
+                        quota_identifiers: list[str] = []
+                        for detail in error_info.get("details", []):
+                            if not isinstance(detail, dict):
+                                continue
+                            detail_type = str(detail.get("@type", ""))
+                            if not detail_type.endswith("QuotaFailure"):
+                                continue
+                            if detail.get("quotaId"):
+                                quota_identifiers.append(str(detail["quotaId"]).upper())
+                            violations = detail.get("violations")
+                            if isinstance(violations, list):
+                                for violation in violations:
+                                    if not isinstance(violation, dict):
+                                        continue
+                                    for field in ("quotaId", "quotaMetric", "subject"):
+                                        if violation.get(field):
+                                            quota_identifiers.append(
+                                                str(violation[field]).upper()
+                                            )
+                        if response.status_code == 429:
+                            is_daily = any(
+                                token in item
+                                for item in quota_identifiers
+                                for token in ("DAILY", "PERDAY", "PER_DAY")
+                            ) or any(
+                                token in field
+                                for field in (reason, message)
+                                for token in ("DAILY", "PERDAY", "PER_DAY")
+                            )
+                            error = (
+                                "provider_daily_quota_exhausted"
+                                if is_daily
+                                else "provider_rate_limited"
+                            )
+                    except (ValueError, AttributeError, TypeError):
+                        retry_delay = None
+                    return {
+                        "error": error,
+                        "status_code": response.status_code,
+                        "retry_after": retry_after,
+                        "retry_delay": retry_delay,
+                        "dispatched": True,
+                    }
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 65_536:
+                        return {
+                            "error": "provider_error",
+                            "status_code": 200,
+                            "dispatched": True,
+                        }
+            value = json.loads(body)
+            usage = value.get("usageMetadata") if isinstance(value, dict) else None
+            candidates = value.get("candidates") if isinstance(value, dict) else None
+            if not isinstance(candidates, list) or len(candidates) != 1:
+                return {
+                    "error": "provider_error",
+                    "status_code": 200,
+                    "dispatched": True,
+                    "usage": usage,
+                }
+            candidate = candidates[0]
+            if (
+                not isinstance(candidate, dict)
+                or candidate.get("finishReason") != "STOP"
+            ):
+                return {
+                    "error": "provider_error",
+                    "status_code": 200,
+                    "dispatched": True,
+                    "usage": usage,
+                }
+            content = candidate.get("content", {})
+            parts = content.get("parts", []) if isinstance(content, dict) else []
+            if (
+                not isinstance(parts, list)
+                or len(parts) != 1
+                or not isinstance(parts[0], dict)
+                or set(parts[0]) != {"text"}
+                or not isinstance(parts[0]["text"], str)
+            ):
+                return {
+                    "error": "provider_error",
+                    "status_code": 200,
+                    "dispatched": True,
+                    "usage": usage,
+                }
+            return {"text": parts[0]["text"], "usage": usage, "dispatched": True}
+        except httpx.TimeoutException:
+            return {
+                "error": "provider_timeout",
+                "status_code": None,
+                "dispatched": True,
+            }
+        except httpx.HTTPError:
+            return {"error": "provider_error", "status_code": None, "dispatched": True}
+        except (ValueError, TypeError, AttributeError):
+            return {"error": "provider_error", "status_code": None, "dispatched": True}
+        finally:
+            if owned:
+                client.close()
 
 
 class ProfileDrivenSynthesisProvider(LLMProviderProtocol):
