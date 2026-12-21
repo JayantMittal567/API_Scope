@@ -7,6 +7,7 @@ percentile latency computations, and Windows filesystem connection closing.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -238,7 +239,6 @@ def test_save_and_get_run_roundtrip_preserves_cases_and_assertions(
     assert fetched.results[1].test_name == "Case 2 Fail"
     assert fetched.results[1].status == CaseStatus.FAILED
     assert fetched.results[1].assertion_results[0]["actual"] == 500
-
     assert fetched.results[2].test_name == "Case 3 Error"
     assert fetched.results[2].status == CaseStatus.ERROR
     assert fetched.results[2].error_message == "Network transport timeout"
@@ -253,6 +253,70 @@ def test_save_and_get_run_roundtrip_preserves_cases_and_assertions(
     assert latest.run_id == "run-uuid-001"
 
     db_mgr.close()
+
+
+def test_new_timeout_and_assertion_evaluation_evidence_roundtrip(
+    tmp_path: Path,
+) -> None:
+    manager = DatabaseManager(tmp_path / "evidence.db")
+    repository = RunRepository(manager)
+    start = datetime(2026, 12, 21, tzinfo=UTC)
+    failed = _make_dummy_case(
+        "assertion failed",
+        "items",
+        CaseStatus.FAILED,
+        assertions=[
+            {
+                "rule_type": "status",
+                "passed": False,
+                "expected": 200,
+                "actual": 404,
+                "message": "mismatch",
+                "evaluation_error": False,
+            }
+        ],
+    )
+    errored = _make_dummy_case(
+        "evaluator error",
+        "items",
+        CaseStatus.ERROR,
+        assertions=[
+            {
+                "rule_type": "jsonpath",
+                "passed": False,
+                "expected": 1,
+                "actual": None,
+                "message": "invalid path",
+                "evaluation_error": True,
+            }
+        ],
+    )
+    from dataclasses import replace
+
+    failed = replace(failed, assertion_passed=False, assertion_evaluation_error=False)
+    errored = replace(errored, assertion_passed=None, assertion_evaluation_error=True)
+    run = RunResult(
+        "evidence-run",
+        "test",
+        start,
+        start,
+        1.0,
+        2,
+        0,
+        1,
+        1,
+        0,
+        [failed, errored],
+        timed_out=True,
+    )
+    repository.save_run(run)
+    stored = repository.get_run("evidence-run")
+    assert stored is not None and stored.timed_out is True
+    assert stored.results[0].assertion_passed is False
+    assert stored.results[0].assertion_evaluation_error is False
+    assert stored.results[1].assertion_passed is None
+    assert stored.results[1].assertion_evaluation_error is True
+    assert stored.results[1].assertion_results[0]["evaluation_error"] is True
 
 
 def test_get_run_unknown_id_returns_none(tmp_path: Path) -> None:
@@ -674,3 +738,74 @@ def test_migrated_legacy_database_supports_repository_operations(
     assert len(fetched.results) == 1
     assert fetched.results[0].response_body == '{"ok": true}'
     assert fetched.results[0].correlation_id == "corr-legacy-1"
+
+
+def test_run_provenance_roundtrips_and_legacy_rows_remain_unknown(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "provenance.db"
+    _create_legacy_database(db_path, full_schema=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO runs(run_id,started_at,finished_at,duration_ms,total_tests,passed_tests,failed_tests,error_tests,skipped_tests) VALUES('old','2026-01-01','2026-01-01',0,0,0,0,0,0)"
+    )
+    conn.execute(
+        "INSERT INTO case_results(run_id,case_order,test_name,module,tags_json,status,verified,method,url,request_headers_json,response_headers_json,extracted_variables_json,extraction_errors_json) VALUES('old',0,'legacy','api','[]','PASSED',1,'GET','https://api.example.com','{}','{}','{}','[]')"
+    )
+    conn.commit()
+    conn.close()
+
+    manager = DatabaseManager(db_path)
+    try:
+        repo = RunRepository(manager)
+        old = repo.get_run("old")
+        assert old is not None
+        assert old.source_fingerprints is None
+        assert old.environment_fingerprint is None
+        assert old.selection_fingerprint is None
+        assert old.timed_out is None
+        assert len(old.results) == 1
+        assert old.results[0].source_ref is None
+        assert old.results[0].source_fingerprint is None
+        assert old.results[0].parameter_fingerprint is None
+        assert old.results[0].assertion_passed is None
+        assert old.results[0].assertion_evaluation_error is None
+
+        now = datetime(2026, 1, 2, tzinfo=UTC)
+        case = _make_dummy_case("new", "api", CaseStatus.PASSED)
+        case = replace(
+            case,
+            source_ref="suites/api.yaml",
+            source_fingerprint="a" * 64,
+            parameter_fingerprint="b" * 64,
+        )
+        repo.save_run(
+            RunResult(
+                "new",
+                "staging",
+                now,
+                now,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0,
+                [case],
+                source_fingerprints={"suites/api.yaml": "a" * 64},
+                environment_fingerprint="c" * 64,
+                selection_fingerprint="d" * 64,
+            )
+        )
+        fetched = repo.get_run("new")
+        assert fetched is not None
+        assert fetched.source_fingerprints == {"suites/api.yaml": "a" * 64}
+        assert fetched.environment_fingerprint == "c" * 64
+        assert fetched.selection_fingerprint == "d" * 64
+        assert fetched.results[0].source_ref == "suites/api.yaml"
+        assert fetched.results[0].source_fingerprint == "a" * 64
+        assert fetched.results[0].parameter_fingerprint == "b" * 64
+        with manager.connection() as conn:
+            initialize_schema(conn)
+    finally:
+        manager.close()

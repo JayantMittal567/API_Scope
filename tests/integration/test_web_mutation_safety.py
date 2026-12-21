@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from apiscope.core.executor import RequestExecutor
+from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
 from apiscope.core.run_service import RunService
 from apiscope.web import DashboardConfig, create_web_app
 from tests.conftest import AuthenticatedTestClient
@@ -61,6 +61,44 @@ def test_server_ceiling_blocks_injected_permissive_run_service(tmp_path: Path) -
         )
     assert response.status_code == 403
     executor.execute.assert_not_called()
+
+
+def test_server_production_blocks_selected_development_for_sync_run(
+    tmp_path: Path,
+) -> None:
+    sent = []
+    suite = _suite(tmp_path, "POST")
+    environment_file = tmp_path / "development.yaml"
+    environment_file.write_text(
+        "name: development\nis_production: false\nvariables: {}\n",
+        encoding="utf-8",
+    )
+    cfg = DashboardConfig(
+        db_path=tmp_path / "history.db",
+        base_dir=tmp_path,
+        allow_mutation=True,
+        environment_name=" Production ",
+    )
+    executor = RequestExecutor(
+        transport=httpx.MockTransport(
+            lambda request: sent.append(request) or httpx.Response(200)
+        ),
+        policy=TargetAccessPolicy(allowed_hosts={"api.example.invalid"}),
+    )
+    with AuthenticatedTestClient(
+        create_web_app(cfg, run_service=RunService(executor=executor))
+    ) as client:
+        response = client.post(
+            "/api/runs",
+            json={
+                "suite_path": suite.name,
+                "env_file": environment_file.name,
+                "allow_mutation": True,
+                "confirm_isolated_env": True,
+            },
+        )
+    assert response.status_code == 403
+    assert sent == []
 
 
 def test_authorized_web_mutation_still_blocks_destructive_operation(

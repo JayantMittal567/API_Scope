@@ -103,6 +103,7 @@ from apiscope.web.data_loader import (
     resolve_planning_plan_path,
 )
 from apiscope.web.jobs import create_jobs_router
+from apiscope.web.manual_lab import create_manual_lab_router
 from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
     generate_login_csrf_tokens,
@@ -111,6 +112,7 @@ from apiscope.web.security import (
     sanitize_display_context,
     validate_artifact_filename,
 )
+from apiscope.web.suite_workspace import create_suite_router
 from apiscope.web.templates import create_jinja_environment
 
 logger = get_logger("web")
@@ -502,6 +504,10 @@ def create_web_app(
         return JSONResponse({"detail": json_safe(exc.errors())}, status_code=422)
 
     app.include_router(create_jobs_router(cfg))
+    app.include_router(
+        create_suite_router(cfg.base_dir.resolve(), csrf_secret.encode())
+    )
+    app.include_router(create_manual_lab_router(cfg, runner))
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request, next: str = "/") -> Response:
@@ -1402,6 +1408,7 @@ def create_web_app(
                 environment_is_production=(
                     environment.is_production if environment else False
                 ),
+                server_environment_name=cfg.environment_name,
             )
         except ExecutionSafetyError:
             return JSONResponse(
@@ -1417,6 +1424,7 @@ def create_web_app(
                 module=payload.module,
                 tags=payload.tags,
                 data_file=payload.data_file,
+                environment_file=payload.env_file,
                 base_dir=cfg.base_dir,
                 safety_policy=execution_policy,
             )

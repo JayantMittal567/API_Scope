@@ -160,6 +160,7 @@ class MutationReportRecord:
     complete: bool
     report: dict[str, Any]
     created_at: str
+    target_navigation: list[dict[str, Any]] | None = None
 
 
 def _finite_json_float(value: str) -> float:
@@ -395,6 +396,23 @@ def _migrate_case_results_columns(conn: sqlite3.Connection) -> None:
             "dispatch_attempted",
             "ALTER TABLE case_results ADD COLUMN dispatch_attempted INTEGER",
         ),
+        ("source_ref", "ALTER TABLE case_results ADD COLUMN source_ref TEXT"),
+        (
+            "source_fingerprint",
+            "ALTER TABLE case_results ADD COLUMN source_fingerprint TEXT",
+        ),
+        (
+            "parameter_fingerprint",
+            "ALTER TABLE case_results ADD COLUMN parameter_fingerprint TEXT",
+        ),
+        (
+            "assertion_passed",
+            "ALTER TABLE case_results ADD COLUMN assertion_passed INTEGER",
+        ),
+        (
+            "assertion_evaluation_error",
+            "ALTER TABLE case_results ADD COLUMN assertion_evaluation_error INTEGER",
+        ),
     )
 
     def existing_columns() -> set[str]:
@@ -408,6 +426,28 @@ def _migrate_case_results_columns(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError:
             if column not in existing_columns():
                 raise
+
+
+def _migrate_run_provenance_columns(conn: sqlite3.Connection) -> None:
+    """Add nullable provenance columns; legacy records remain explicitly unknown."""
+    for column in (
+        "source_fingerprints_json",
+        "environment_fingerprint",
+        "selection_fingerprint",
+    ):
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+        if column in existing:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT")
+        except sqlite3.OperationalError:
+            if column not in {
+                row[1] for row in conn.execute("PRAGMA table_info(runs)")
+            }:
+                raise
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    if "timed_out" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN timed_out INTEGER")
 
 
 def _jobs_table_sql(table_name: str = "jobs") -> str:
@@ -455,6 +495,7 @@ def _create_mutation_report_schema(conn: sqlite3.Connection) -> None:
             complete INTEGER NOT NULL CHECK(complete IN (0,1)),
             report_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            target_navigation_json TEXT,
             FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE,
             FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE SET NULL
         )"""
@@ -463,6 +504,11 @@ def _create_mutation_report_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_mutation_reports_created "
         "ON mutation_reports(created_at DESC, report_id DESC)"
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(mutation_reports)")}
+    if "target_navigation_json" not in columns:
+        conn.execute(
+            "ALTER TABLE mutation_reports ADD COLUMN target_navigation_json TEXT"
+        )
 
 
 def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
@@ -578,10 +624,16 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
             failed_tests INTEGER NOT NULL,
             error_tests INTEGER NOT NULL,
             skipped_tests INTEGER NOT NULL,
-            has_warnings INTEGER NOT NULL DEFAULT 0
+            has_warnings INTEGER NOT NULL DEFAULT 0,
+            source_fingerprints_json TEXT,
+            environment_fingerprint TEXT,
+            selection_fingerprint TEXT,
+            timed_out INTEGER
         );
         """
     )
+
+    _migrate_run_provenance_columns(conn)
 
     conn.execute(
         """
@@ -626,10 +678,17 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
             expected_json TEXT,
             actual_json TEXT,
             message TEXT NOT NULL,
+            evaluation_error INTEGER,
             FOREIGN KEY (case_result_id) REFERENCES case_results (id) ON DELETE CASCADE
         );
         """
     )
+
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(assertion_results)")}
+    if "evaluation_error" not in columns:
+        conn.execute(
+            "ALTER TABLE assertion_results ADD COLUMN evaluation_error INTEGER"
+        )
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_case_results_run_id ON case_results (run_id);"
@@ -1475,6 +1534,7 @@ class JobRepository:
         run_id: str | None,
         report: dict[str, Any],
         result_summary: dict[str, Any],
+        target_navigation: list[dict[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> JobRecord:
         """Atomically attach a mutation report and complete its owning job."""
@@ -1487,6 +1547,43 @@ class JobRepository:
         _validate_mutation_report_shape(report)
         encoded = self._json(report, 256 * 1024, "mutation report")
         summary_json = self._json(result_summary, JOB_RESULT_MAX, "result summary")
+        if target_navigation is not None and (
+            not isinstance(target_navigation, list)
+            or len(target_navigation) > 1000
+            or any(
+                not isinstance(item, dict)
+                or set(item)
+                != {
+                    "target_id",
+                    "test_name",
+                    "module",
+                    "row_index",
+                    "ordinal",
+                    "source_ref",
+                    "source_fingerprint",
+                }
+                or not isinstance(item["target_id"], str)
+                or not isinstance(item["test_name"], str)
+                or not isinstance(item["module"], str)
+                or type(item["ordinal"]) is not int
+                or item["ordinal"] < 0
+                or item["row_index"] is not None
+                and (type(item["row_index"]) is not int or item["row_index"] < 0)
+                or item["source_ref"] is not None
+                and not isinstance(item["source_ref"], str)
+                or item["source_fingerprint"] is not None
+                and not isinstance(item["source_fingerprint"], str)
+                for item in target_navigation
+            )
+            or len({item["target_id"] for item in target_navigation})
+            != len(target_navigation)
+        ):
+            raise JobPayloadError("Invalid mutation target navigation")
+        target_navigation_json = (
+            self._json(target_navigation, 256 * 1024, "mutation target navigation")
+            if target_navigation is not None
+            else None
+        )
         fingerprint = report.get("baseline_fingerprint")
         score = report.get("oracle_kill_score")
         complete = report.get("complete")
@@ -1536,7 +1633,7 @@ class JobRepository:
             if row["run_id"] is not None and row["run_id"] != run_id:
                 raise JobStateConflictError("Mutation job references another run")
             conn.execute(
-                "INSERT INTO mutation_reports(report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO mutation_reports(report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at,target_navigation_json) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     report_id,
                     job_id,
@@ -1546,6 +1643,7 @@ class JobRepository:
                     int(complete),
                     encoded,
                     stamp,
+                    target_navigation_json,
                 ),
             )
             cursor = conn.execute(
@@ -1565,7 +1663,7 @@ class JobRepository:
         try:
             with self._connection() as conn:
                 row = conn.execute(
-                    "SELECT report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at FROM mutation_reports WHERE report_id=?",
+                    "SELECT report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at,target_navigation_json FROM mutation_reports WHERE report_id=?",
                     (report_id,),
                 ).fetchone()
                 if row is None:
@@ -1603,6 +1701,9 @@ class JobRepository:
                     bool(row["complete"]),
                     report,
                     row["created_at"],
+                    json.loads(row["target_navigation_json"])
+                    if row["target_navigation_json"] is not None
+                    else None,
                 )
         except (ValueError, TypeError, UnicodeError) as exc:
             raise JobPersistenceError("Stored mutation report is invalid") from exc
@@ -1831,8 +1932,10 @@ class RunRepository:
                 INSERT OR REPLACE INTO runs (
                     run_id, environment_name, started_at, finished_at,
                     duration_ms, total_tests, passed_tests, failed_tests,
-                    error_tests, skipped_tests, has_warnings
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_tests, skipped_tests, has_warnings, source_fingerprints_json,
+                    environment_fingerprint, selection_fingerprint
+                    , timed_out
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_result.run_id,
@@ -1845,7 +1948,13 @@ class RunRepository:
                     run_result.failed_tests,
                     run_result.error_tests,
                     run_result.skipped_tests,
-                    1 if has_warnings else 0,
+                    1 if (has_warnings or run_result.has_warnings) else 0,
+                    json.dumps(run_result.source_fingerprints)
+                    if run_result.source_fingerprints is not None
+                    else None,
+                    run_result.environment_fingerprint,
+                    run_result.selection_fingerprint,
+                    None if run_result.timed_out is None else int(run_result.timed_out),
                 ),
             )
 
@@ -1858,9 +1967,11 @@ class RunRepository:
                         elapsed_ms, request_headers_json, response_headers_json,
                         extracted_variables_json, extraction_errors_json,
                         error_message, skip_reason, row_index, response_body,
-                        correlation_id, dispatch_attempted
+                        correlation_id, dispatch_attempted, source_ref,
+                        source_fingerprint, parameter_fingerprint
+                        , assertion_passed, assertion_evaluation_error
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -1893,6 +2004,15 @@ class RunRepository:
                             if getattr(case, "dispatch_attempted", None) is None
                             else (1 if case.dispatch_attempted else 0)
                         ),
+                        case.source_ref,
+                        case.source_fingerprint,
+                        case.parameter_fingerprint,
+                        None
+                        if case.assertion_passed is None
+                        else int(case.assertion_passed),
+                        None
+                        if case.assertion_evaluation_error is None
+                        else int(case.assertion_evaluation_error),
                     ),
                 )
                 case_id = cursor.lastrowid
@@ -1909,8 +2029,8 @@ class RunRepository:
                         """
                         INSERT INTO assertion_results (
                             case_result_id, assertion_order, rule_type,
-                            passed, expected_json, actual_json, message
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            passed, expected_json, actual_json, message, evaluation_error
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             case_id,
@@ -1920,6 +2040,9 @@ class RunRepository:
                             expected_json,
                             actual_json,
                             message,
+                            None
+                            if assertion.get("evaluation_error") is None
+                            else int(assertion["evaluation_error"]),
                         ),
                     )
 
@@ -1974,6 +2097,11 @@ class RunRepository:
                             "expected": expected_val,
                             "actual": actual_val,
                             "message": a_row["message"],
+                            "evaluation_error": (
+                                None
+                                if a_row["evaluation_error"] is None
+                                else bool(a_row["evaluation_error"])
+                            ),
                         }
                     )
 
@@ -2009,6 +2137,19 @@ class RunRepository:
                             if dict(c_row).get("dispatch_attempted") is None
                             else bool(dict(c_row)["dispatch_attempted"])
                         ),
+                        assertion_passed=(
+                            None
+                            if dict(c_row).get("assertion_passed") is None
+                            else bool(c_row["assertion_passed"])
+                        ),
+                        assertion_evaluation_error=(
+                            None
+                            if dict(c_row).get("assertion_evaluation_error") is None
+                            else bool(c_row["assertion_evaluation_error"])
+                        ),
+                        source_ref=dict(c_row).get("source_ref"),
+                        source_fingerprint=dict(c_row).get("source_fingerprint"),
+                        parameter_fingerprint=dict(c_row).get("parameter_fingerprint"),
                     )
                 )
 
@@ -2037,6 +2178,18 @@ class RunRepository:
             has_warnings=has_warnings,
             blocked_tests=blocked_count,
             results=case_results,
+            source_fingerprints=(
+                json.loads(run_row["source_fingerprints_json"])
+                if dict(run_row).get("source_fingerprints_json") is not None
+                else None
+            ),
+            environment_fingerprint=dict(run_row).get("environment_fingerprint"),
+            selection_fingerprint=dict(run_row).get("selection_fingerprint"),
+            timed_out=(
+                None
+                if dict(run_row).get("timed_out") is None
+                else bool(run_row["timed_out"])
+            ),
         )
 
     def get_latest_run(self) -> RunResult | None:

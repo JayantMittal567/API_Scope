@@ -774,6 +774,8 @@ def run(
             module=module,
             tags=tag,
             data_file=data_file,
+            environment_file=env_file,
+            base_dir=effective_base,
             include_proposed=include_proposed,
             allow_mutation=allow_mutation,
         )

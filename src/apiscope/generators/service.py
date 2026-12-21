@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from apiscope.core.exceptions import DefinitionError
+from apiscope.core.models import ApiKeyAuth, BasicAuth, BearerAuth
 from apiscope.definitions.collection import (
     TestCollection,
     load_collection,
@@ -76,6 +77,23 @@ def test_definition_to_dict(test_def: TestDefinition) -> dict[str, Any]:
 
     if test_def.request.retry_non_idempotent is not None:
         req_dict["retry_non_idempotent"] = bool(test_def.request.retry_non_idempotent)
+
+    auth = test_def.request.auth
+    if isinstance(auth, BearerAuth):
+        req_dict["auth"] = {"type": "bearer", "token": auth.token}
+    elif isinstance(auth, BasicAuth):
+        req_dict["auth"] = {
+            "type": "basic",
+            "username": auth.username,
+            "password": auth.password,
+        }
+    elif isinstance(auth, ApiKeyAuth):
+        req_dict["auth"] = {
+            "type": "api_key",
+            "name": auth.name,
+            "location": auth.location.value,
+            "value": auth.value,
+        }
 
     source_val = (
         test_def.source.value

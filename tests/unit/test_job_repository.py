@@ -429,12 +429,38 @@ def test_atomic_mutation_report_completion_and_null_run_reference(repo):
             "excluded_count": 0,
             "reason_code": None,
         },
+        target_navigation=[
+            {
+                "target_id": "target-a",
+                "test_name": "case-a",
+                "module": "api",
+                "row_index": 0,
+                "ordinal": 0,
+                "source_ref": "suite.yaml",
+                "source_fingerprint": "a" * 64,
+            },
+            {
+                "target_id": "target-b",
+                "test_name": "case-a",
+                "module": "api",
+                "row_index": 1,
+                "ordinal": 2,
+                "source_ref": "suite.yaml",
+                "source_fingerprint": "a" * 64,
+            },
+        ],
     )
     assert completed.status == "COMPLETED"
     stored = repo.get_mutation_report(report_id)
     assert stored is not None
     assert stored.job_id == job.job_id and stored.run_id is None
     assert stored.report == report
+    assert stored.target_navigation is not None
+    assert [item["target_id"] for item in stored.target_navigation] == [
+        "target-a",
+        "target-b",
+    ]
+    assert [item["row_index"] for item in stored.target_navigation] == [0, 1]
     assert [
         event["event_type"] for event in repo.list_events_after(job.job_id, 0).events
     ] == [

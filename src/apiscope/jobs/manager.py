@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import hmac
 import json
 import logging
@@ -12,6 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
@@ -404,6 +406,7 @@ class JobManager:
             confirm_isolated_env=confirmed,
             environment_name=environment.name,
             environment_is_production=environment.is_production,
+            server_environment_name=self.cfg.environment_name,
         )
         if policy.mode.value != job.safety_mode:
             raise ExecutionSafetyError(
@@ -550,12 +553,15 @@ class JobManager:
             baseline = service.run_collection(
                 collection=selected_collection,
                 environment=environment,
+                module=payload.get("module"),
+                tags=payload.get("tags"),
                 data_rows=inputs.data_rows,
                 base_dir=base,
                 safety_policy=policy,
                 should_abort=baseline_abort,
                 capture_observer=captures,
             )
+            baseline = replace(baseline, source_fingerprints=dict(inputs.manifest))
             if should_abort():
                 raise JobCanceledError("Job cancellation requested")
             if time.monotonic() >= deadline:
@@ -645,7 +651,13 @@ class JobManager:
                 "reason_code": report_data.get("campaign_reason"),
             }
             self._finalize_mutation(
-                job.job_id, report_id, baseline_run_id, report_data, summary, signal
+                job.job_id,
+                report_id,
+                baseline_run_id,
+                report_data,
+                summary,
+                signal,
+                self._mutation_target_navigation(captures.exchanges, baseline),
             )
         except JobCanceledError:
             if self.stop_event.is_set():
@@ -700,7 +712,51 @@ class JobManager:
                 except Exception as exc:
                     logger.warning("RunService close failed (%s)", type(exc).__name__)
 
-    def _finalize_mutation(self, job_id, report_id, run_id, report, summary, signal):
+    @staticmethod
+    def _mutation_target_navigation(exchanges, baseline):
+        navigation = []
+        seen = set()
+        for exchange in exchanges:
+            identity = json.dumps(
+                [
+                    exchange.test_name,
+                    exchange.module,
+                    exchange.row_index,
+                    exchange.ordinal,
+                ],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            target_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+            if target_id in seen:
+                continue
+            seen.add(target_id)
+            case = next(
+                (
+                    item
+                    for item in baseline.results
+                    if item.test_name == exchange.test_name
+                    and item.module == exchange.module
+                    and item.row_index == exchange.row_index
+                ),
+                None,
+            )
+            navigation.append(
+                {
+                    "target_id": target_id,
+                    "test_name": exchange.test_name,
+                    "module": exchange.module,
+                    "row_index": exchange.row_index,
+                    "ordinal": exchange.ordinal,
+                    "source_ref": case.source_ref if case else None,
+                    "source_fingerprint": case.source_fingerprint if case else None,
+                }
+            )
+        return navigation
+
+    def _finalize_mutation(
+        self, job_id, report_id, run_id, report, summary, signal, target_navigation
+    ):
         if signal.is_set():
             self._finalize("cancel", job_id, None, None, signal)
             return
@@ -711,7 +767,12 @@ class JobManager:
                 return
             try:
                 self.repository.complete_mutation_campaign(
-                    job_id, report_id, run_id, report, summary
+                    job_id,
+                    report_id,
+                    run_id,
+                    report,
+                    summary,
+                    target_navigation=target_navigation,
                 )
                 return
             except JobStateConflictError:
@@ -777,6 +838,7 @@ class JobManager:
                 data_file=self._safe_path(base, payload["data_file"])
                 if payload.get("data_file")
                 else None,
+                environment_file=payload.get("env_file"),
                 base_dir=base,
                 safety_policy=policy,
                 on_progress=progress,

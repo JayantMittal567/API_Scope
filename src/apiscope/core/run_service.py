@@ -33,11 +33,13 @@ from apiscope.core.contracts import (
 )
 from apiscope.core.exceptions import (
     DefinitionError,
+    ExecutionSafetyError,
     InvalidRequestError,
     VariableResolutionError,
 )
 from apiscope.core.executor import (
     DISPATCH_ATTEMPTED_ATTRIBUTE,
+    POLICY_BLOCKED_ATTRIBUTE,
     RequestExecutor,
     _sanitize_url,
 )
@@ -49,6 +51,7 @@ from apiscope.core.logging_config import (
     redact_sensitive_text,
 )
 from apiscope.core.models import ApiKeyAuth, ApiKeyLocation, BasicAuth, BearerAuth
+from apiscope.core.provenance import canonical_fingerprint, workspace_reference
 from apiscope.core.results import CaseResult, CaseStatus, RunResult
 from apiscope.core.safety import (
     DryRunReport,
@@ -116,6 +119,19 @@ def _auth_variables(request: TestRequestDefinition) -> set[str]:
     if isinstance(auth, BasicAuth):
         return _find_referenced_variables((auth.username, auth.password))
     return set()
+
+
+def _non_secret_identity(value: Any) -> Any:
+    """Keep only reliably non-secret fields in parameter identity material."""
+    if isinstance(value, dict):
+        return {
+            key: _non_secret_identity(item)
+            for key, item in value.items()
+            if isinstance(key, str) and not _is_secret_key(key)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_non_secret_identity(item) for item in value]
+    return value
 
 
 def _request_variables(request: TestRequestDefinition) -> set[str]:
@@ -397,6 +413,7 @@ class RunService:
         tags: list[str] | None = None,
         data_rows: list[dict[str, Any]] | None = None,
         data_file: str | Path | None = None,
+        environment_file: str | Path | None = None,
         base_dir: Path | None = None,
         include_proposed: bool = False,
         allow_mutation: bool | None = None,
@@ -471,6 +488,86 @@ class RunService:
         run_id = self._id_generator()
         env_name = environment.name if environment else None
 
+        provenance_sources: dict[str, str] = {}
+        definition_fingerprints: dict[int, tuple[str | None, str]] = {}
+        for definition in tests_to_run:
+            source_ref = workspace_reference(definition.file_path, base_dir)
+            if source_ref is None:
+                source_ref = workspace_reference(
+                    definition.file_path, collection.base_dir
+                )
+            fingerprint = canonical_fingerprint(
+                {
+                    "name": definition.name,
+                    "module": definition.module,
+                    "tags": definition.tags,
+                    "request": definition.request,
+                    "extract": definition.extract,
+                    "assertions": definition.assertions,
+                    "source": definition.source,
+                    "status": definition.status,
+                }
+            )
+            definition_fingerprints[id(definition)] = (source_ref, fingerprint)
+            if source_ref is not None:
+                provenance_sources[source_ref] = fingerprint
+        collection_ref = workspace_reference(
+            collection.file_path, base_dir or collection.base_dir
+        )
+        if collection_ref is not None:
+            provenance_sources[collection_ref] = canonical_fingerprint(
+                {
+                    "name": collection.name,
+                    "module": collection.module,
+                    "tags": collection.tags,
+                    "definitions": [
+                        definition_fingerprints[id(item)][1] for item in tests_to_run
+                    ],
+                }
+            )
+        data_ref = workspace_reference(data_file, base_dir or collection.base_dir)
+        if data_ref is not None and data_rows is not None:
+            provenance_sources[data_ref] = canonical_fingerprint(data_rows)
+        environment_ref = workspace_reference(
+            environment_file, base_dir or collection.base_dir
+        )
+        if environment_ref is not None and environment is not None:
+            provenance_sources[environment_ref] = canonical_fingerprint(
+                {
+                    "name": environment.name,
+                    "variables": environment.variables,
+                    "secrets": environment.secrets,
+                    "is_production": environment.is_production,
+                }
+            )
+        safe_environment = None
+        if environment is not None:
+            safe_environment = {
+                key: _non_secret_identity(value)
+                for key, value in environment.variables.items()
+                if key not in environment.secrets and not _is_secret_key(key)
+            }
+        environment_fingerprint = (
+            canonical_fingerprint(
+                {
+                    "name": env_name,
+                    "is_production": environment.is_production,
+                    "variables": safe_environment,
+                }
+            )
+            if environment is not None
+            else None
+        )
+        selection_fingerprint = canonical_fingerprint(
+            {
+                "module": module.strip().casefold() if module else None,
+                "tags": sorted(
+                    {tag.strip().casefold() for tag in tags or [] if tag.strip()}
+                ),
+                "tests": [(item.name, item.module) for item in tests_to_run],
+            }
+        )
+
         effective_safety = self._resolve_policy(safety_policy, allow_mutation)
 
         # Build execution sequence list
@@ -488,7 +585,21 @@ class RunService:
                 for var in test_def.extract:
                     runtime_vars.pop(var, None)
                     failed_chain_variables.add(var)
-            all_case_results.append(result)
+            source_ref, source_fingerprint = definition_fingerprints.get(
+                id(test_def), (None, canonical_fingerprint(test_def.name))
+            )
+            all_case_results.append(
+                replace(
+                    result,
+                    source_ref=source_ref,
+                    source_fingerprint=source_fingerprint,
+                    parameter_fingerprint=(
+                        canonical_fingerprint(_non_secret_identity(row_vars))
+                        if row_index is not None
+                        else None
+                    ),
+                )
+            )
             if on_progress is not None:
                 on_progress(len(all_case_results), resolved_total, result.test_name)
 
@@ -739,6 +850,8 @@ class RunService:
                             skip_reason=permit.reason,
                             row_index=row_index,
                             correlation_id=corr_id,
+                            dispatch_attempted=False,
+                            policy_blocked=True,
                         ),
                     )
                     continue
@@ -777,6 +890,9 @@ class RunService:
                         capture_observer.discard(capture_token)
                     sanitized_err = self._mask_text(str(exc), secret_values())
                     dispatch_evidence = getattr(exc, DISPATCH_ATTEMPTED_ATTRIBUTE, None)
+                    policy_blocked = isinstance(exc, ExecutionSafetyError) or bool(
+                        getattr(exc, POLICY_BLOCKED_ATTRIBUTE, False)
+                    )
                     record_case(
                         test_def,
                         CaseResult(
@@ -816,6 +932,7 @@ class RunService:
                                 if dispatch_evidence is None
                                 else bool(dispatch_evidence)
                             ),
+                            policy_blocked=policy_blocked,
                         ),
                     )
                     continue
@@ -944,6 +1061,7 @@ class RunService:
                         if assertion_summary.verified
                         and not assertion_summary.has_evaluation_errors
                         else None,
+                        assertion_evaluation_error=assertion_summary.has_evaluation_errors,
                         method=http_request.method.value
                         if hasattr(http_request.method, "value")
                         else str(http_request.method),
@@ -1025,12 +1143,27 @@ class RunService:
             results=all_case_results,
             timed_out=timed_out,
             has_warnings=timed_out,
+            source_fingerprints=provenance_sources or None,
+            environment_fingerprint=environment_fingerprint,
+            selection_fingerprint=selection_fingerprint,
         )
 
     def close(self) -> None:
         """Close the internally owned request executor, if any."""
         if self._owns_executor:
             self._executor.close()
+
+    def isolated_for_manual(self, safety_policy: ExecutionSafetyPolicy) -> RunService:
+        """Create an independent Manual Lab service with isolated cookies."""
+        if not isinstance(self._executor, RequestExecutor):
+            raise DefinitionError("Manual Lab requires an isolatable RequestExecutor")
+        service = RunService(
+            executor=self._executor.isolated_copy(safety_policy),
+            safety_policy=safety_policy,
+            max_run_duration_seconds=min(self._max_run_duration_seconds, 60.0),
+        )
+        service._owns_executor = True
+        return service
 
     def dry_run(
         self,

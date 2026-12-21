@@ -129,6 +129,58 @@ def test_run_service_cooperative_abort_prevents_first_request() -> None:
     assert requests == []
 
 
+def test_provenance_uses_loaded_definition_when_file_changes_during_execution(
+    tmp_path,
+) -> None:
+    from apiscope.core.provenance import canonical_fingerprint
+
+    source = tmp_path / "suite.yaml"
+    source.write_text("loaded definition", encoding="utf-8")
+    definition = TestDefinition(
+        name="identity",
+        module="api",
+        request=TestRequestDefinition(method="GET", url="https://api.example.com"),
+        file_path=source,
+    )
+    expected_fingerprint = canonical_fingerprint(
+        {
+            "name": definition.name,
+            "module": definition.module,
+            "tags": definition.tags,
+            "request": definition.request,
+            "extract": definition.extract,
+            "assertions": definition.assertions,
+            "source": definition.source,
+            "status": definition.status,
+        }
+    )
+    calls = []
+
+    def handler(_request):
+        calls.append(True)
+        source.write_text("changed after load", encoding="utf-8")
+        return httpx.Response(200, json={"ok": True})
+
+    service = RunService(
+        executor=RequestExecutor(transport=httpx.MockTransport(handler))
+    )
+    result = service.run_collection(
+        TestCollection("suite", "api", tests=[definition], base_dir=tmp_path),
+        data_rows=[{"case": "one"}, {"case": "two"}],
+        base_dir=tmp_path,
+    )
+    assert len(calls) == 2
+    assert result.source_fingerprints == {"suite.yaml": expected_fingerprint}
+    assert [case.source_fingerprint for case in result.results] == [
+        expected_fingerprint,
+        expected_fingerprint,
+    ]
+    assert [case.parameter_fingerprint for case in result.results][0] != [
+        case.parameter_fingerprint for case in result.results
+    ][1]
+    assert source.read_text(encoding="utf-8") == "changed after load"
+
+
 def test_secret_chaining_raw_at_runtime_and_masked_in_results() -> None:
     """Covers: FR-16, FR-18, NFR-03
 
@@ -813,6 +865,53 @@ def test_duration_exhaustion_sets_serialized_warnings():
     assert result.skipped_tests == 1
     assert result.to_dict()["timed_out"] and result.has_warnings
     assert not result.all_passed
+
+
+def test_persisted_policy_denial_keeps_safe_structured_evidence(tmp_path):
+    credential = "synthetic-persisted-query-secret"
+    definition = TestDefinition(
+        name="blocked delete",
+        module="items",
+        request=TestRequestDefinition(
+            method="DELETE",
+            url=f"https://api.example.com/items?tenant_key={credential}",
+            auth=ApiKeyAuth(name="tenant_key", value=credential, location="query"),
+        ),
+    )
+    sent = []
+    service = RunService(
+        executor=RequestExecutor(
+            transport=httpx.MockTransport(
+                lambda request: sent.append(request) or httpx.Response(204)
+            )
+        )
+    )
+    run = service.run_collection(
+        TestCollection(name="blocked", module="items", tests=[definition]),
+        safety_policy=ExecutionSafetyPolicy.read_only(),
+    )
+    case = run.results[0]
+    assert case.policy_blocked is True
+    assert case.dispatch_attempted is False
+    assert case.skip_reason is not None
+    assert credential not in case.skip_reason
+    assert "https://api.example.com" not in case.skip_reason
+    assert "DELETE" in case.skip_reason and "DESTRUCTIVE" in case.skip_reason
+    assert credential not in run.to_dict()["results"][0]["skip_reason"]
+    assert sent == []
+
+    database = DatabaseManager(tmp_path / "safe-policy-denial.db")
+    try:
+        repository = RunRepository(database)
+        repository.save_run(run)
+        stored = repository.get_run(run.run_id)
+        assert stored is not None
+        persisted = stored.results[0]
+        assert persisted.dispatch_attempted is False
+        assert persisted.skip_reason == case.skip_reason
+        assert credential not in persisted.to_dict()["skip_reason"]
+    finally:
+        database.close()
 
 
 @pytest.mark.parametrize(

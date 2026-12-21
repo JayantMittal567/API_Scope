@@ -90,6 +90,17 @@ class ExecutionMode(StrEnum):
     PERMIT_ALL = "PERMIT_ALL"
 
 
+def _policy_denial_reason(
+    method: str, risk: OperationRisk, mode: ExecutionMode, explanation: str
+) -> str:
+    """Build policy diagnostics without retaining request URLs or credentials."""
+    safe_method = method if re.fullmatch(r"[A-Z]{1,16}", method) else "UNKNOWN"
+    return (
+        f"Blocked by execution safety policy: {safe_method} ({risk.value}) "
+        f"denied by {explanation} (policy mode {mode.value})."
+    )
+
+
 def authorize_execution_policy(
     *,
     server_allow_mutation: bool,
@@ -97,6 +108,7 @@ def authorize_execution_policy(
     confirm_isolated_env: bool,
     environment_name: str,
     environment_is_production: bool,
+    server_environment_name: str | None = None,
 ) -> ExecutionSafetyPolicy:
     """Build a web execution policy within a server-controlled permission ceiling."""
     flags = (
@@ -116,6 +128,10 @@ def authorize_execution_policy(
         or not confirm_isolated_env
         or environment_is_production
         or environment_name.strip().lower() in PRODUCTION_ENVIRONMENTS
+        or (
+            isinstance(server_environment_name, str)
+            and server_environment_name.strip().lower() in PRODUCTION_ENVIRONMENTS
+        )
     ):
         raise ExecutionSafetyError("Outbound mutations are not authorized")
     return ExecutionSafetyPolicy(
@@ -386,10 +402,11 @@ class ExecutionSafetyPolicy:
                 return PolicyEvaluationResult(
                     permitted=False,
                     risk=intrinsic if risk == OperationRisk.READ_ONLY else risk,
-                    reason=(
-                        f"Blocked by execution safety policy: Mutating operation "
-                        f"'{method_str} {url}' cannot execute against designated "
-                        f"production environment '{environment.name}'."
+                    reason=_policy_denial_reason(
+                        method_str,
+                        intrinsic if risk == OperationRisk.READ_ONLY else risk,
+                        self.mode,
+                        "the production environment floor",
                     ),
                 )
 
@@ -402,10 +419,11 @@ class ExecutionSafetyPolicy:
             return PolicyEvaluationResult(
                 permitted=False,
                 risk=risk,
-                reason=(
-                    f"Blocked by execution safety policy: Operation "
-                    f"'{method_str} {url}' has UNKNOWN risk classification "
-                    "and is blocked under conservative policy."
+                reason=_policy_denial_reason(
+                    method_str,
+                    risk,
+                    self.mode,
+                    "the conservative operation policy",
                 ),
             )
 
@@ -414,11 +432,11 @@ class ExecutionSafetyPolicy:
             return PolicyEvaluationResult(
                 permitted=False,
                 risk=risk,
-                reason=(
-                    f"Blocked by execution safety policy: Operation "
-                    f"'{method_str} {url}' is classified as DESTRUCTIVE, "
-                    f"but policy is {self.mode.value} (authorize via "
-                    "--allow-mutation in a designated non-production environment)."
+                reason=_policy_denial_reason(
+                    method_str,
+                    risk,
+                    self.mode,
+                    "the destructive-operation restriction",
                 ),
             )
 
@@ -426,11 +444,11 @@ class ExecutionSafetyPolicy:
             return PolicyEvaluationResult(
                 permitted=False,
                 risk=risk,
-                reason=(
-                    f"Blocked by execution safety policy: Operation "
-                    f"'{method_str} {url}' is classified as MUTATING, "
-                    f"but policy is {self.mode.value} (authorize via "
-                    "--allow-mutation in a designated non-production environment)."
+                reason=_policy_denial_reason(
+                    method_str,
+                    risk,
+                    self.mode,
+                    "the mutation authorization requirement",
                 ),
             )
 
