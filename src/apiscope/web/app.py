@@ -34,6 +34,7 @@ from pydantic import (
     field_validator,
 )
 
+from apiscope.analysis.deep_advisor import load_config as load_advisor_config
 from apiscope.analysis.health_models import ModuleHealthReport
 from apiscope.analysis.health_service import HealthService
 from apiscope.analysis.silent_failure_service import (
@@ -84,6 +85,7 @@ from apiscope.planning.approval_service import (
 )
 from apiscope.planning.service import TestPlanningService
 from apiscope.reports.report_service import ReportFormat, ReportService
+from apiscope.web.analysis_api import create_analysis_router
 from apiscope.web.auth import (
     SESSION_COOKIE,
     hash_password,
@@ -103,6 +105,7 @@ from apiscope.web.data_loader import (
     resolve_planning_plan_path,
 )
 from apiscope.web.jobs import create_jobs_router
+from apiscope.web.manual_lab import create_manual_lab_router
 from apiscope.web.middleware import CsrfAuthMiddleware
 from apiscope.web.security import (
     generate_login_csrf_tokens,
@@ -111,6 +114,7 @@ from apiscope.web.security import (
     sanitize_display_context,
     validate_artifact_filename,
 )
+from apiscope.web.suite_workspace import create_suite_router
 from apiscope.web.templates import create_jinja_environment
 
 logger = get_logger("web")
@@ -486,8 +490,42 @@ def create_web_app(
         lifespan=lifespan,
     )
 
+    @app.middleware("http")
+    async def analysis_no_store(request: Request, call_next):
+        response = await call_next(request)
+        analysis_paths = {
+            "/api/runs",
+            "/api/runs/compare",
+            "/api/coverage",
+            "/api/assistant/questions",
+            "/api/assistant/answer",
+            "/api/assistant/deep-analyze",
+            "/api/quality-gate",
+            "/api/analysis/export",
+        }
+        if request.url.path in analysis_paths:
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
     @app.exception_handler(RequestValidationError)
-    async def safe_validation_error(_request: Request, exc: RequestValidationError):
+    async def safe_validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path in {
+            "/api/assistant/questions",
+            "/api/assistant/answer",
+            "/api/assistant/deep-analyze",
+            "/api/quality-gate",
+            "/api/analysis/export",
+        }:
+            return JSONResponse(
+                {"detail": {"code": "invalid_request"}},
+                status_code=422,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
         def json_safe(value: Any) -> Any:
             if isinstance(value, float) and not math.isfinite(value):
                 return "[non-finite number]"
@@ -502,6 +540,11 @@ def create_web_app(
         return JSONResponse({"detail": json_safe(exc.errors())}, status_code=422)
 
     app.include_router(create_jobs_router(cfg))
+    app.include_router(create_analysis_router(cfg, load_advisor_config()))
+    app.include_router(
+        create_suite_router(cfg.base_dir.resolve(), csrf_secret.encode())
+    )
+    app.include_router(create_manual_lab_router(cfg, runner))
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request, next: str = "/") -> Response:
@@ -1402,6 +1445,7 @@ def create_web_app(
                 environment_is_production=(
                     environment.is_production if environment else False
                 ),
+                server_environment_name=cfg.environment_name,
             )
         except ExecutionSafetyError:
             return JSONResponse(
@@ -1417,6 +1461,7 @@ def create_web_app(
                 module=payload.module,
                 tags=payload.tags,
                 data_file=payload.data_file,
+                environment_file=payload.env_file,
                 base_dir=cfg.base_dir,
                 safety_policy=execution_policy,
             )

@@ -858,6 +858,18 @@ def create_jobs_router(config: Any) -> APIRouter:
             return JSONResponse({"error": "Mutation report not found"}, status_code=404)
         report = dict(record.report)
         report["run_id"] = record.run_id
+        report["target_navigation"] = (
+            [
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key != "source_fingerprint"
+                }
+                for item in (record.target_navigation or [])
+            ]
+            if record.target_navigation is not None
+            else None
+        )
         return JSONResponse(report)
 
     @router.get("/api/jobs/{job_id}/events")

@@ -246,6 +246,10 @@ def test_authenticated_mutation_campaign_runs_live_once_then_offline_and_persist
     result = report.json()
     assert result["oracle_kill_score"] == 100.0
     assert result["complete"] is False
+    assert len(result["target_navigation"]) == 1
+    assert result["target_navigation"][0]["target_id"] in result["targets"]
+    assert result["target_navigation"][0]["source_ref"] == "suite.yaml"
+    assert "source_fingerprint" not in result["target_navigation"][0]
     assert job["run_id"] == summary["run_id"]
     assert detached_job["run_id"] is None
     assert "run_id" not in detached_job["result_summary"]

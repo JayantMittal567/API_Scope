@@ -54,6 +54,11 @@ class CaseResult:
     correlation_id: str = ""
     dispatch_attempted: bool | None = None
     assertion_passed: bool | None = None
+    assertion_evaluation_error: bool | None = None
+    source_ref: str | None = None
+    source_fingerprint: str | None = None
+    parameter_fingerprint: str | None = None
+    policy_blocked: bool | None = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to a 100% JSON-serializable dictionary."""
@@ -82,6 +87,9 @@ class CaseResult:
             "correlation_id": self.correlation_id,
             "dispatch_attempted": self.dispatch_attempted,
             "assertion_passed": self.assertion_passed,
+            "assertion_evaluation_error": self.assertion_evaluation_error,
+            "policy_blocked": self.policy_blocked,
+            "source_ref": self.source_ref,
         }
 
 
@@ -108,13 +116,16 @@ class RunResult:
     results: list[CaseResult]
     has_warnings: bool = False
     blocked_tests: int = 0
-    timed_out: bool = False
+    timed_out: bool | None = False
+    source_fingerprints: dict[str, str] | None = None
+    environment_fingerprint: str | None = None
+    selection_fingerprint: str | None = None
 
     @property
     def all_passed(self) -> bool:
         """Return True only if at least one test ran and all tests passed."""
         return (
-            not self.timed_out
+            self.timed_out is False
             and self.total_tests > 0
             and self.passed_tests == self.total_tests
         )

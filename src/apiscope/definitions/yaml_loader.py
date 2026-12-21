@@ -10,7 +10,14 @@ from typing import Any
 import yaml
 
 from apiscope.core.exceptions import DefinitionError
-from apiscope.core.models import BodyType, HttpMethod
+from apiscope.core.models import (
+    ApiKeyAuth,
+    ApiKeyLocation,
+    BasicAuth,
+    BearerAuth,
+    BodyType,
+    HttpMethod,
+)
 from apiscope.definitions.models import (
     DefinitionSource,
     DefinitionStatus,
@@ -160,6 +167,44 @@ def parse_test_definition(
         follow_redirects=follow_redirects,
         retry_non_idempotent=retry_non_idempotent,
     )
+
+    auth_data = req_data.get("auth")
+    if auth_data is not None:
+        if not isinstance(auth_data, dict):
+            raise DefinitionError(
+                f"'request.auth' must be a mapping in test '{name}'{origin}."
+            )
+        auth_type = auth_data.get("type")
+        if auth_type == "bearer" and isinstance(auth_data.get("token"), str):
+            request_def.auth = BearerAuth(token=auth_data["token"])
+        elif (
+            auth_type == "basic"
+            and isinstance(auth_data.get("username"), str)
+            and isinstance(auth_data.get("password"), str)
+        ):
+            request_def.auth = BasicAuth(
+                username=auth_data["username"], password=auth_data["password"]
+            )
+        elif (
+            auth_type == "api_key"
+            and isinstance(auth_data.get("name"), str)
+            and isinstance(auth_data.get("value"), str)
+        ):
+            try:
+                location = ApiKeyLocation.from_string(
+                    auth_data.get("location", "header")
+                )
+            except Exception as err:
+                raise DefinitionError(
+                    f"Invalid API-key auth location in test '{name}'{origin}."
+                ) from err
+            request_def.auth = ApiKeyAuth(
+                name=auth_data["name"], location=location, value=auth_data["value"]
+            )
+        else:
+            raise DefinitionError(
+                f"Unsupported or malformed request auth in test '{name}'{origin}."
+            )
 
     # 4. Validate tags, extract, assertions
     tags = data.get("tags", [])

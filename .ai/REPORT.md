@@ -1,3 +1,78 @@
+# 2026-12-21 — A7 Final AGY Repair Batch
+- Completed remaining A7/AGY repairs across `core/advisor_budget.py`, `generators/ai_generator.py`, `analysis/deep_advisor.py`, `analysis/assistant_service.py`, and `tests/unit/test_a7_deep_advisor.py`: rolling-window folding with single-fold guard on expired unsettled entries, independent per-reservation cancellation, frozen startup budget enforcement, `QuotaFailure` violation/mixed-tool-part rejection, finite non-shortening `Retry-After`/`RetryInfo` cooldowns with single half-open recovery probe and concurrency-safe cooldown preservation, full 8-question bounded evidence (`criterion_id`) & `E0` navigation, strict usage & dispatch accounting, DEL/surrogate/scheme output filtering, local-context cache isolation, exception-safe slot/`_inflight`/probe cleanup with fallback on post-provider errors, and A6 `next_actions` completeness/gate confidence checks aligned to `coverage_status="assessed"|"partial"`.
+- Verification after final edits: `test_a7_deep_advisor.py` + `test_analysis_api.py` (**24 passed**); scoped Ruff check and format check passed (prior 7-file gate before residual 4-fix batch: 90 passed; earlier full suite before directed corrections: 1,326 passed, 1 skipped).
+- Final cumulative review archive `E:\APIScope\ApiScope-Phase-A7-AGY-Final-Review.zip` verified for ZIP integrity, repository parity, baseline diff, metadata, and SHA-256 checksums.
+
+# 2026-12-21 — A7 Directed Correction
+- Fixed mutation projection to reuse A6 validated report counts; captured server advisor configuration at app construction and masked its key representation.
+- Added explicit JSON schema instructions, bounded combined prompt sizing, stricter non-200 provider classification, and retained historical A7 verification results separately.
+- Focused A7/A6/API/provider/planning gate: **84 passed**; scoped Ruff, formatting and CRLF-aware diff checks passed.
+- Earlier full suite (before this correction): 1,326 passed, 1 skipped; no full suite was rerun as directed. Corrected review ZIP details are in the completion response.
+
+# 2026-12-21 — Phase A7 Optional Gemini Deep Analysis
+- Added the authenticated strict deep-analysis POST with unchanged deterministic A6 answer, bounded evidence projection, validated advisory-only Gemini output, safe fallbacks, TTL/LRU cache, shared rolling budget and cooldown.
+- Corrected A6 historical unknown assertion confidence and conservative `next_actions`; added mocked provider, budget, cache, output-validation and authenticated API regressions.
+- Focused A7/A6/API/provider checks: **46 passed**. Full suite: **1,326 passed, 1 skipped in 194.81s** (existing Windows symlink skip); Ruff, 252-file format, compileall and CRLF-aware diff checks passed.
+- Work remains unstaged and uncommitted. Cumulative review ZIP verification details are in the completion response.
+
+# 2026-12-21 — A6 Consolidated Final Corrections
+- Corrected coverage percentages, baseline-missing verdicts, status-consistent gate counts, historical verification, assistant projections/navigation/confidence, corrupt mutation selection, strict selector/policy handling, CLI parity/path safety, and substantive escaped exports.
+- Added behavioral regressions for real A5 coverage/comparison structures, every case-evidence outcome, mutation ambiguity with corrupt siblings, policy parity, Markdown/JSON bounds and injection, CLI exit behavior, and destination path checks.
+- Focused A6/A5 gate: **84 passed**. Final full suite: **1,316 passed, 1 skipped in 196.67s**; Ruff, 249-file format, compileall, and CRLF-aware diff checks passed.
+- Corrected cumulative archive and verified inventory, ZIP integrity, both synthetic log fixtures, and per-file worktree byte parity; no stage, commit, push, reset, stash, or clean.
+
+# 2026-12-21 — A5 Directed Final Acceptance Repairs
+- Fixed latency identity projection and full-scope aggregate statistics; tightened shared blocked/failed evidence, mutation navigation allowlist/size validation, run-list duration/provenance projection, zero-baseline latency verdicts, and bounded operation-only OpenAPI reference processing.
+- Added regressions for exact latency identity and fingerprint secrecy, a 1,001-group tail regression, blocked contradictory evidence and coverage failure classes, corrupt oversized/extra-key navigation with valid sibling isolation, nonfinite run listing, zero baseline, and aggregate reference budget.
+- Affected A5/repository/job/latency/OpenAPI/API/RunService/inventory tests: 143 passed. Scoped Ruff/format, compilation and CRLF-aware diff checks passed.
+- Prior full repository gate remains 1,288 passed, 1 skipped; it predates this directed follow-up and was not rerun per request.
+- Fresh archive: E:\APIScope\ApiScope-Phase-A5-Final-Review.zip; no stage, commit, push, reset, stash, or clean.
+
+# 2026-12-21 — A5 Consolidated Final Corrections
+- Corrected conservative shared execution evidence, exact source case indexes, one-to-one parameter matching, reusable latency statistics, coverage attribution/rollups, strict mutation navigation validation, non-initializing SQLite reads, and pre-hydration/detail/spec bounds.
+- Added regressions for contradictory/legacy evidence, RunService extraction and assertionless outcomes, filtered navigation, duplicate/mixed identities, parameterized latency, bounded comparison details, unsafe metadata, read-only GETs, and exact 503/413 contracts.
+- Focused A5/repository/job/API/RunService/latency/inventory gate: 130 passed before final full-suite run. Final full suite: 1,288 passed, 1 skipped in 186.92s. Ruff check passed; format check passed (243 files); compileall and CRLF-aware diff check passed.
+- Review archive requested at E:\APIScope\ApiScope-Phase-A5-Corrected-Review.zip; no stage, commit, push, reset, stash, or clean.
+
+# 2026-12-21 — Phase A5 Run Comparison, Coverage and Mutation Evidence
+- Added nullable policy-blocked evidence persistence, bounded run summaries, exact run-scoped mutation-report lookup with corrupt-report isolation, and read-only authenticated run comparison/coverage APIs.
+- Added deterministic comparison identities/outcomes/context, safe navigation, per-case latency deltas with grouped LatencyDriftAnalyzer statistics, and method-aware current-workspace OpenAPI operation coverage with distinct rollups and separate mutation evidence.
+- Focused A5 persistence, comparison, coverage, API, latency and endpoint-inventory regressions: 74 passed. Final full suite: 1,275 passed, 1 skipped; Ruff, format (243 files), compileall and CRLF-aware diff check passed.
+- A6 assistant/release readiness/exports, A7 conditional Gemini analysis, frontend work and deployment remain deferred; no Git staging/history operation was performed.
+
+# 2026-12-21 — Policy Denial Diagnostic Confidentiality
+- Removed raw request URLs from shared execution-policy denial text; diagnostics retain safe method, risk, policy mode, and concise denial explanation.
+- Added custom query API-key and URL-path credential regressions: Manual Lab returns 403 without dispatch or credential disclosure; a persisted RunService denial retains safe `skip_reason` and `dispatch_attempted=false`.
+- Focused gate: 73 passed across mutation authorization, RunService, and Manual Lab; file-scoped Ruff and format checks passed.
+- Cumulative A1–A4 review ZIP regenerated and verified with per-file SHA-256 inventory and byte equality; archive metadata contains the focused verification results.
+
+# 2026-12-21 — Phase 4A1–A4 Directed Remaining Corrections
+- Completed credential projection/restoration in `web/suite_workspace.py` and `web/manual_lab.py` (new/switched `api_key` auth references, case-insensitive custom header names, `request.params` query keys, cookie API-key consistency, recursive validation of new list elements, and `_project_test` historical resolution).
+- Fixed update rename collision checks (`409 duplicate_test_identity`), normalized update identity handling, and full suite/test validation in `_read()` so invalid suites are marked non-editable and excluded from `/api/workspace/readiness` while empty suites remain editable.
+- Added structured `policy_blocked` evidence across `core/results.py`, `core/executor.py`, `core/run_service.py`, and `web/manual_lab.py` to distinguish pre-dispatch `403 execution_blocked`, `not_dispatched` (e.g., missing variables), `blocked_after_dispatch`, `transport_error`, and `response_received` without fragile message substring matching or misusing `dispatch_attempted=False`.
+- Moved Manual Lab synchronous validation, semaphore-guarded execution, and cleanup to `run_in_threadpool` after bounded async body streaming so `/healthz` stays responsive under active Manual Lab load while enforcing the 4-request concurrency ceiling.
+- Verification: focused regression suite 127 passed in 8.80s; final full `pytest tests -q` 1,265 passed, 1 skipped in 180.63s (Windows symlink fixture unavailable); Ruff, format check (237 files), `compileall`, and CRLF-aware `git diff --check` passed. Cumulative review archive and `review/metadata.json` updated with latest verification results and preserved `sample_app/logs/access.log` and `sample_app/logs/app.log`.
+
+# 2026-12-21 — Phase 4A1–A4 Consolidated Foundation Correction
+- Corrected the server production authorization floor, protected suite credential projection/restoration and atomic suite editing/discovery bounds, Manual Lab HTTP decoding/client isolation/strict limits, historical and target-specific navigation, and nullable persistence/provenance evidence.
+- Added regression coverage for synchronous and Manual Lab production fencing with zero dispatch, credential references and custom API-key query round trips, suite lifecycle/integrity, compressed responses, authentication/CSRF, and timeout/assertion evidence; findings F01–F12 and AGY-01–06 are mapped in `.ai/HANDOFF.md`.
+- Verification: final full `pytest tests -q` passed 1,259 tests with 1 existing Windows symlink skip in 192.01s; repository Ruff check passed; format check passed (237 files); `compileall` passed; CRLF-aware `git diff --check` passed. Final Manual Lab and navigation-focused run passed 11 tests.
+- Windows symlink fixture remains unavailable on this host. Changes remain unstaged and uncommitted; archive verification includes the exact tracked synthetic `sample_app/logs/access.log` and `sample_app/logs/app.log` fixtures.
+
+# 2026-12-20 — Phase 4A-1 Provenance and Persistence
+- Added nullable run/case provenance, loaded-definition fingerprints, workspace-relative references, and non-secret environment, selection, and parameter identities; mutation baselines persist their immutable loaded-input manifest and explicit target navigation.
+- Added idempotent SQLite migrations for legacy run/case/report schemas. Historical records remain NULL for missing provenance; no heuristic reconstruction or report scoring/lifecycle changes.
+- Preserved the existing authentication round-trip implementation. Updated synchronous API/CLI runs, background suite jobs, mutation campaigns, report retrieval, and repository persistence.
+- Focused affected tests: 170 passed, 1 skipped (Windows symlink creation unavailable). Scoped Ruff passed; format check passed (18 files); `git -c core.whitespace=cr-at-eol diff --check` passed.
+- Remaining Phase 4A work: suite management, regression-save flow, Manual Lab, comparison, coverage/intelligence, assistant, Gemini advisor, exports, frontend API contract, and broader verification; no full regression suite or review ZIP run/created.
+
+# 2026-12-20 — Phase 4A partial checkpoint
+- Read-only preflight matched the requested baseline: `feat/v1-manual-lab-frontend`, HEAD `0338c9e929be86afb929a22d7657cc245652d62a`, initially clean.
+- Added YAML parse/serialization round-trip support for bearer, basic, and API-key auth using existing auth models; added parameterized round-trip regression coverage.
+- Focused verification: `.venv` pytest `tests/unit/test_definitions.py -q` — 49 passed; scoped Ruff check and CRLF-aware diff check passed. Initial run had a pytest collection error from imported serializer, fixed by aliasing the test import.
+- Phase 4A-1/2/3 remain incomplete: provenance/migrations, suite management, manual lab, comparison, coverage/intelligence, Gemini, exports, broad API integration and consolidated verification are not implemented in this checkpoint.
+- No Git staging/history operations or archive creation. Resume from the above baseline and continue Phase 4A; no audit or completion claim is made.
+
 # ApiScope Batch 3C Final Scoped Repair — 2026-12-20
 - Replaced synthetic redaction runtime variables with per-row contextual credential state; short credentials now receive provenance-aware masking after execution, including sensitive assertion diagnostics and structured previews.
 - Moved qualification progress emission to immediately before campaign execution and made nonempty whitespace-only direct-worker tag filters fail closed.
@@ -241,6 +316,21 @@
 - Docker Compose config validation passed; Docker daemon unavailable (`docker info` engine pipe error), so local image build and runtime smoke remain unverified.
 # REPORT.md — Append-Only Execution Log (Newest on Top)
 
+## 2026-12-21 — Phase 4A A4 Manual Lab and Investigation Foundation
+- A3 dependency check found weak two-test coverage, protected auth projection writes failed validation, sensitive legacy values could be replaced, proposal `status`/`source` could be client-edited, and create DTO was permissive. Fixed protected projection restoration, new credential-reference enforcement, immutable approval metadata, strict create DTO, and expanded A3 suite tests (now 4 cases). No A3 route authentication bypass was found; all endpoints register behind the existing global session/CSRF middleware.
+- Added `POST /api/lab/execute` through existing `RunService`/`RequestExecutor`, strict DTO, pre-dispatch assertion validation, current server mutation ceiling and environment production fence, existing SSRF/redirect controls, four-request concurrency bound, ephemeral outcomes, and a 10 MB streaming response cap in the executor. Added historical case source resolution with `current`/`changed`/`missing`/`no_provenance`, and bounded mutation-target navigation with target/run relationship checks and advisory survivor categories. A3 save remains an explicit separate `PUT` operation.
+- Focused A1–A4 batch: 141 passed. Full `.venv` suite: 1,244 passed, 1 skipped in 183.73s. Skip: existing Windows symlink creation unavailable. Full Ruff passed, format passed (237 files), compileall passed, targeted architecture/SQL scan showed no web SQL or upward core imports, and CRLF-aware diff check passed.
+- Contract extended at `.ai/PHASE_4A_API_CONTRACT.md`; `.env.example` CSRF note corrected. Limitations: manual requests are synchronous and not guaranteed cancelable after dispatch; parameter row values are not stored, so source resolution reports that prerequisite; only inline A3 collections are writable; generic app-specific secret detection remains incomplete; source resolution describes the current source and does not reconstruct historical credentials.
+- Cumulative A1–A4 review archive and final hash are recorded in HANDOFF after packaging. Branch `feat/v1-manual-lab-frontend`, HEAD `0338c9e929be86afb929a22d7657cc245652d62a`; no stage/commit/push/reset/clean/stash.
+- Archive verified at `E:\APIScope\ApiScope-Phase-4A1-A4-Foundation-Review-20261221-131508.zip`. It contains 282 repository files plus baseline diff and metadata. Protected `benchmarks/task28` was inspected (5 files, 146,565 bytes), omitted from packaging, and no tests reference it.
+
+## 2026-12-21 — Phase 4A Batch A3 Workspace Suite API
+- Added authenticated router endpoints for suite discovery/detail/create/inline test add-update-remove, environment/specification discovery, and workspace readiness. Inline suite edits use SHA-256 full-file optimistic revisions, normalized process-local path locks, same-directory temporary replacement, and explicit read-only responses for referenced-file collections.
+- Suite responses redact values under recognized sensitive field names. Regression writes require `confirm_assertions=true`, nonempty rules accepted by `AssertionEngine.validate_rules()`, and reject duplicate/ambiguous identities. Added `.ai/PHASE_4A_API_CONTRACT.md` with request/response examples and current limits.
+- Focused test: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_suite_workspace.py -q` — 2 passed. Scoped Ruff check and formatting passed for `suite_workspace.py`, `app.py`, and its test.
+- Changed/new: `src/apiscope/web/suite_workspace.py`, `src/apiscope/web/app.py`, `tests/unit/test_suite_workspace.py`, `.ai/PHASE_4A_API_CONTRACT.md`, `.ai/REPORT.md`, `.ai/HANDOFF.md`. Existing dirty A1/A2 work preserved; branch `feat/v1-manual-lab-frontend`, HEAD `0338c9e929be86afb929a22d7657cc245652d62a`; no staging/history operations.
+- Limits: A3 currently edits inline YAML collections only; discovery uses conventional `environments/` and `specs/` directories. Generic application secrets and concurrent external filesystem writers are not covered. A4 can connect Manual Lab regression-save UI to the implemented write contract after review.
+
 ## 2026-12-20 — Batch 3A Consolidated Final Corrections (F-01–F-06)
 - Confirmed branch `feat/step-3-mutation-testing`, baseline HEAD `9a659ec7d18547b95f03721097663d7e2315269d`, and preserved all 16 expected unstaged Batch 3A paths. Existing implementation in the six authorized findings was audited and regression coverage retained/expanded in the cumulative worktree; no Batch 3B/3C work.
 - F-01 bounded path decoding/normalization classifies raw and normalized paths conservatively, including overrides and production fencing; F-02 strips API-key, proxy authorization, authorization, cookies, and auth objects across origins persistently; F-03 JSON equality distinguishes booleans recursively while preserving numeric equality; F-04 request variable discovery includes builder-resolved auth fields with structured skip/error behavior; F-05 schema validation/evaluation uses local-only, bounded, cycle-safe reference handling; F-06 baseline UTF-8 rocket literal matches Git and remains intact.
@@ -290,3 +380,9 @@
 - Worker revalidates paths and current safety permissions, checks current planning fingerprints/approval storage, isolates guided artifacts, forces offline/no-AI preview, persists bounded summaries and run references, and retries only transient terminal writes.
 - Verification: focused execution/lifespan batch 113 passed; full `pytest tests -q` 1005 passed in 152.82s; Ruff and format checks passed (225 files); compileall and architecture/layering scan passed; CRLF-aware diff check passed. Known run-save/completion crash window and single-process worker limitation are documented in HANDOFF; HTTP job APIs remain Phase 2D-3.
 - Files include new cancellation/suite-loader/jobs modules and manager/lifespan/service tests, plus updates to executor, RunService, GuidedWorkflowService, web app, and this documentation. Original uncommitted Phase 2D-1 files are retained in the cumulative review archive.
+# 2026-12-21 — Phase A6 deterministic analysis
+- Added read-only evidence context, strict quality-gate policy/evaluation, eight fixed Scope Assistant handlers, evidence-linked recommendations, and safe bounded JSON/Markdown renderers.
+- Added authenticated assistant, gate and export endpoints plus `apiscope gate` and `apiscope export-analysis` with structured result codes and workspace-safe no-clobber output.
+- Documented A6 route schemas, selectors, policy semantics, limitations and CLI behavior in `.ai/PHASE_4A_API_CONTRACT.md`.
+- Focused A6/A5 regression gate: 83 passed. Final full suite: 1,315 passed, 1 skipped in 199.95s; Ruff check, 249-file format check, compileall, and CRLF-aware diff check passed.
+- Corrected cumulative review ZIP, per-file hash inventory, ZIP integrity and worktree byte parity are recorded in the completion response; branch/HEAD retained and no stage, commit, push, reset, stash or clean operation was performed.

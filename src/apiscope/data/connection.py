@@ -26,14 +26,17 @@ class DatabaseConfig:
 class DatabaseManager:
     """Manages SQLite database connections, lifecycle, and filesystem access."""
 
-    def __init__(self, db_path: str | Path = "apiscope.db") -> None:
+    def __init__(
+        self, db_path: str | Path = "apiscope.db", *, read_only: bool = False
+    ) -> None:
         """Initialize database manager and ensure directory exists.
 
         Args:
             db_path: Path to SQLite database file or ':memory:'.
         """
         self.db_path = str(db_path)
-        if self.db_path != ":memory:":
+        self.read_only = read_only
+        if self.db_path != ":memory:" and not read_only:
             parent = Path(self.db_path).parent
             if str(parent) not in ("", "."):
                 parent.mkdir(parents=True, exist_ok=True)
@@ -45,7 +48,7 @@ class DatabaseManager:
         Returns:
             Configured sqlite3.Connection instance.
         """
-        self._connection = create_connection(self.db_path)
+        self._connection = create_connection(self.db_path, read_only=self.read_only)
         return self._connection
 
     @contextmanager
@@ -58,7 +61,7 @@ class DatabaseManager:
         Yields:
             Configured sqlite3.Connection instance.
         """
-        with get_connection(self.db_path) as conn:
+        with get_connection(self.db_path, read_only=self.read_only) as conn:
             yield conn
 
     def close(self) -> None:
@@ -78,7 +81,9 @@ class DatabaseManager:
         self.close()
 
 
-def create_connection(db_path: str | Path = "apiscope.db") -> sqlite3.Connection:
+def create_connection(
+    db_path: str | Path = "apiscope.db", *, read_only: bool = False
+) -> sqlite3.Connection:
     """Create and configure a new SQLite connection.
 
     Configures:
@@ -96,7 +101,12 @@ def create_connection(db_path: str | Path = "apiscope.db") -> sqlite3.Connection
         sqlite3.Error: If connection or PRAGMA execution fails.
     """
     path_str = str(db_path)
-    conn = sqlite3.connect(path_str, timeout=5.0)
+    if read_only and path_str != ":memory:":
+        conn = sqlite3.connect(
+            Path(path_str).resolve().as_uri() + "?mode=ro", timeout=5.0, uri=True
+        )
+    else:
+        conn = sqlite3.connect(path_str, timeout=5.0)
     conn.row_factory = sqlite3.Row
 
     # Enforce foreign key constraints
@@ -104,7 +114,7 @@ def create_connection(db_path: str | Path = "apiscope.db") -> sqlite3.Connection
     conn.execute("PRAGMA busy_timeout = 5000;")
 
     # Enable WAL mode for file-based databases to improve concurrent read/write
-    if path_str != ":memory:":
+    if path_str != ":memory:" and not read_only:
         conn.execute("PRAGMA journal_mode = WAL;")
 
     return conn
@@ -113,6 +123,8 @@ def create_connection(db_path: str | Path = "apiscope.db") -> sqlite3.Connection
 @contextmanager
 def get_connection(
     db_path: str | Path = "apiscope.db",
+    *,
+    read_only: bool = False,
 ) -> Generator[sqlite3.Connection, None, None]:
     """Provide a transactional SQLite connection context.
 
@@ -125,7 +137,7 @@ def get_connection(
     Yields:
         Configured sqlite3.Connection instance.
     """
-    conn = create_connection(db_path)
+    conn = create_connection(db_path, read_only=read_only)
     try:
         yield conn
         conn.commit()

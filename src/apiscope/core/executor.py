@@ -44,6 +44,8 @@ from apiscope.core.models import (
 )
 from apiscope.core.safety import ExecutionSafetyPolicy
 
+MAX_RESPONSE_BYTES = 10_000_000
+
 IDEMPOTENT_METHODS: frozenset[HttpMethod] = frozenset(
     {
         HttpMethod.GET,
@@ -55,6 +57,7 @@ IDEMPOTENT_METHODS: frozenset[HttpMethod] = frozenset(
 )
 
 DISPATCH_ATTEMPTED_ATTRIBUTE = "dispatch_attempted"
+POLICY_BLOCKED_ATTRIBUTE = "policy_blocked"
 
 
 def mark_dispatch_evidence(error: Exception, attempted: bool) -> Exception:
@@ -65,6 +68,12 @@ def mark_dispatch_evidence(error: Exception, attempted: bool) -> Exception:
     a rejection raised before dispatch from a request that was actually dispatched.
     """
     setattr(error, DISPATCH_ATTEMPTED_ATTRIBUTE, attempted)
+    return error
+
+
+def mark_policy_blocked(error: Exception) -> Exception:
+    """Attach explicit policy-denial evidence to an exception before it propagates."""
+    setattr(error, POLICY_BLOCKED_ATTRIBUTE, True)
     return error
 
 
@@ -252,8 +261,10 @@ class TargetAccessPolicy:
 
         if scheme not in self.allowed_schemes:
             allowed = ", ".join(sorted(self.allowed_schemes))
-            raise InvalidRequestError(
-                f"Unsupported protocol: '{scheme}'. Only {allowed} are permitted."
+            raise mark_policy_blocked(
+                InvalidRequestError(
+                    f"Unsupported protocol: '{scheme}'. Only {allowed} are permitted."
+                )
             )
 
         hostname = parsed.hostname
@@ -263,9 +274,11 @@ class TargetAccessPolicy:
         hostname_lower = hostname.lower()
 
         if hostname_lower in self.blocked_hosts:
-            raise InvalidRequestError(
-                f"Access to blocked host '{hostname}' is denied by target access "
-                "policy."
+            raise mark_policy_blocked(
+                InvalidRequestError(
+                    f"Access to blocked host '{hostname}' is denied by target access "
+                    "policy."
+                )
             )
 
         # Explicitly authorized targets bypass private network restrictions
@@ -279,9 +292,11 @@ class TargetAccessPolicy:
 
         if not self.allow_private_networks:
             if hostname_lower in {"localhost", "localhost.localdomain"}:
-                raise InvalidRequestError(
-                    f"Access to loopback/local address '{hostname}' is disallowed "
-                    "by target access policy."
+                raise mark_policy_blocked(
+                    InvalidRequestError(
+                        f"Access to loopback/local address '{hostname}' is disallowed "
+                        "by target access policy."
+                    )
                 )
 
             # Check for direct IP address literal
@@ -294,9 +309,11 @@ class TargetAccessPolicy:
                     or ip.is_reserved
                     or ip.is_unspecified
                 ):
-                    raise InvalidRequestError(
-                        f"Access to private/local network IP '{hostname}' is "
-                        "disallowed by target access policy."
+                    raise mark_policy_blocked(
+                        InvalidRequestError(
+                            f"Access to private/local network IP '{hostname}' is "
+                            "disallowed by target access policy."
+                        )
                     )
             except ValueError:
                 # Hostname is a domain name. Resolve DNS if explicitly configured.
@@ -313,12 +330,27 @@ class TargetAccessPolicy:
                                 or resolved_ip.is_reserved
                                 or resolved_ip.is_unspecified
                             ):
-                                raise InvalidRequestError(
-                                    f"Host '{hostname}' resolves to restricted IP "
-                                    f"'{ip_str}' disallowed by target access policy."
+                                raise mark_policy_blocked(
+                                    InvalidRequestError(
+                                        f"Host '{hostname}' resolves to restricted IP "
+                                        f"'{ip_str}' disallowed by target access policy."
+                                    )
                                 )
                     except (socket.gaierror, UnicodeError):
                         pass
+
+
+class _SharedTransport(httpx.BaseTransport):
+    """Delegate transport I/O without transferring ownership to isolated clients."""
+
+    def __init__(self, transport: httpx.BaseTransport) -> None:
+        self._transport = transport
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._transport.handle_request(request)
+
+    def close(self) -> None:
+        return None
 
 
 class RequestExecutor:
@@ -485,8 +517,34 @@ class RequestExecutor:
                 if not self._is_test_client:
                     request_kwargs["timeout"] = timeout
 
-                raw_response = self._client.request(**request_kwargs)
-                dispatched_any = True
+                with self._client.stream(**request_kwargs) as streamed:
+                    dispatched_any = True
+                    chunks: list[bytes] = []
+                    response_size = 0
+                    for chunk in streamed.iter_bytes():
+                        response_size += len(chunk)
+                        if response_size > MAX_RESPONSE_BYTES:
+                            raise mark_dispatch_evidence(
+                                NetworkExecutionError(
+                                    "Response exceeded the configured size limit."
+                                ),
+                                True,
+                            )
+                        chunks.append(chunk)
+                    original_headers = dict(streamed.headers)
+                    internal_headers = httpx.Headers(streamed.headers)
+                    internal_headers.pop("content-encoding", None)
+                    internal_headers.pop("content-length", None)
+                    raw_response = httpx.Response(
+                        streamed.status_code,
+                        headers=internal_headers,
+                        content=b"".join(chunks),
+                        request=streamed.request,
+                        extensions={
+                            **streamed.extensions,
+                            "apiscope.original_headers": original_headers,
+                        },
+                    )
                 hop_elapsed_ms += (time.perf_counter() - start_time) * 1000.0
 
                 # Evaluate transient retry criteria
@@ -852,7 +910,12 @@ class RequestExecutor:
 
         return HttpResponse(
             status_code=raw_response.status_code,
-            headers={str(k): str(v) for k, v in raw_response.headers.items()},
+            headers={
+                str(k): str(v)
+                for k, v in raw_response.extensions.get(
+                    "apiscope.original_headers", raw_response.headers
+                ).items()
+            },
             body=raw_response.text,
             elapsed_ms=total_elapsed_ms,
             size_bytes=len(raw_response.content),
@@ -863,6 +926,19 @@ class RequestExecutor:
         """Close underlying httpx Client session if owned by this executor."""
         if not self._external_client:
             self._client.close()
+
+    def isolated_copy(
+        self, safety_policy: ExecutionSafetyPolicy | None = None
+    ) -> RequestExecutor:
+        """Create a separate client/cookie jar around the injected transport."""
+        return RequestExecutor(
+            config=self.config,
+            policy=self.policy,
+            transport=_SharedTransport(self._client._transport),
+            backoff_factor=self.backoff_factor,
+            sleep_func=self.sleep_func,
+            safety_policy=safety_policy or self.safety_policy,
+        )
 
     def __enter__(self) -> RequestExecutor:
         """Context management entry."""

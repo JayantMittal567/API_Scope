@@ -46,7 +46,7 @@ class LatencyComparison:
     baseline_p95_ms: float | None
     current_p95_ms: float | None
     abs_change_ms: float
-    rel_change_pct: float
+    rel_change_pct: float | None
     verdict: DriftVerdict
     confidence: str
     details: str
@@ -135,7 +135,8 @@ def _calculate_median(values: list[float]) -> float:
     mid = n // 2
     if n % 2 == 1:
         return round(s[mid], 2)
-    return round((s[mid - 1] + s[mid]) / 2.0, 2)
+    value = s[mid - 1] / 2.0 + s[mid] / 2.0
+    return round(value, 2) if math.isfinite(value) else 0.0
 
 
 def _calculate_p95(values: list[float]) -> float | None:
@@ -216,11 +217,17 @@ class LatencyDriftAnalyzer:
         current_run_id: str | None = None,
         baseline_env: str | None = None,
         current_env: str | None = None,
+        *,
+        grouping_keys: tuple[list[str], list[str]] | None = None,
     ) -> LatencyDriftReport:
         """Compare latency across matching operation buckets with statistical safeguards."""
         # 1. Filter completed successful/response-bearing cases (exclude transport timeouts)
-        base_by_op = self._bucket_cases(baseline_cases)
-        curr_by_op = self._bucket_cases(current_cases)
+        base_by_op = self._bucket_cases(
+            baseline_cases, grouping_keys[0] if grouping_keys else None
+        )
+        curr_by_op = self._bucket_cases(
+            current_cases, grouping_keys[1] if grouping_keys else None
+        )
 
         # Collect distinct operations
         all_ops = sorted(set(base_by_op.keys()) | set(curr_by_op.keys()))
@@ -265,8 +272,20 @@ class LatencyDriftAnalyzer:
             ):
                 is_env_incompatible = True
 
-            base_lats = [c.elapsed_ms for c in base_items if c.elapsed_ms is not None]
-            curr_lats = [c.elapsed_ms for c in curr_items if c.elapsed_ms is not None]
+            base_lats = [
+                c.elapsed_ms
+                for c in base_items
+                if isinstance(c.elapsed_ms, (int, float))
+                and math.isfinite(c.elapsed_ms)
+                and c.elapsed_ms >= 0
+            ]
+            curr_lats = [
+                c.elapsed_ms
+                for c in curr_items
+                if isinstance(c.elapsed_ms, (int, float))
+                and math.isfinite(c.elapsed_ms)
+                and c.elapsed_ms >= 0
+            ]
 
             base_n = len(base_lats)
             curr_n = len(curr_lats)
@@ -281,9 +300,15 @@ class LatencyDriftAnalyzer:
                 _calculate_p95(curr_lats) if curr_n >= self.min_p95_samples else None
             )
 
-            abs_change = round(curr_med - base_med, 2)
+            abs_change_raw = curr_med - base_med
+            rel_raw = (abs_change_raw / base_med) * 100.0 if base_med > 0 else None
+            abs_change = (
+                round(abs_change_raw, 2) if math.isfinite(abs_change_raw) else 0.0
+            )
             rel_change = (
-                round((abs_change / base_med) * 100.0, 2) if base_med > 0 else 0.0
+                round(rel_raw, 2)
+                if rel_raw is not None and math.isfinite(rel_raw)
+                else None
             )
 
             if is_env_incompatible:
@@ -302,6 +327,11 @@ class LatencyDriftAnalyzer:
                     f"required: {self.min_samples}). Regression cannot be confirmed."
                 )
                 insufficient_count += 1
+            elif base_med == 0:
+                verdict = DriftVerdict.INSUFFICIENT_DATA
+                confidence = "INSUFFICIENT_DATA"
+                details = "Zero baseline latency makes relative change undefined; no statistical verdict is available."
+                insufficient_count += 1
             else:
                 # Statistical regression check
                 # Requires both relative increase exceeding tolerance factor AND absolute drift >= min_abs_drift_ms
@@ -314,7 +344,11 @@ class LatencyDriftAnalyzer:
                         f"current {curr_med} ms exceeded tolerated limit {tolerated_median:.1f} ms."
                     )
                     regressions_count += 1
-                elif abs_change < -self.min_abs_drift_ms and rel_change <= -20.0:
+                elif (
+                    rel_change is not None
+                    and abs_change < -self.min_abs_drift_ms
+                    and rel_change <= -20.0
+                ):
                     verdict = DriftVerdict.IMPROVED
                     confidence = "MEDIUM"
                     details = (
@@ -375,10 +409,12 @@ class LatencyDriftAnalyzer:
         )
 
     @staticmethod
-    def _bucket_cases(cases: list[CaseResult]) -> dict[str, list[CaseResult]]:
+    def _bucket_cases(
+        cases: list[CaseResult], grouping_keys: list[str] | None = None
+    ) -> dict[str, list[CaseResult]]:
         """Group cases by normalized operation bucket, excluding timeouts/failed requests."""
         buckets: dict[str, list[CaseResult]] = {}
-        for c in cases:
+        for index, c in enumerate(cases):
             # Must have received an HTTP response (timeouts have status_code is None)
             if c.status_code is None or c.elapsed_ms is None:
                 continue
@@ -390,6 +426,10 @@ class LatencyDriftAnalyzer:
             except Exception:
                 parsed_path = c.url
 
-            op_key = f"{c.method.upper()} {parsed_path or c.module}"
+            op_key = (
+                grouping_keys[index]
+                if grouping_keys and index < len(grouping_keys)
+                else f"{c.method.upper()} {parsed_path or c.module}"
+            )
             buckets.setdefault(op_key, []).append(c)
         return buckets

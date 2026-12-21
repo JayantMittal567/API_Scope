@@ -144,6 +144,17 @@ def test_latency_drift_insufficient_data_rejection() -> None:
 
     assert report.has_regressions is False
     assert report.insufficient_data_count == 1
+
+
+def test_latency_drift_zero_baseline_has_undefined_relative_change() -> None:
+    report = LatencyDriftAnalyzer(min_samples_threshold=5).compare_case_samples(
+        [_make_case(f"b{i}", elapsed_ms=0.0) for i in range(5)],
+        [_make_case(f"c{i}", elapsed_ms=50.0) for i in range(5)],
+    )
+    comparison = report.comparisons[0]
+    assert comparison.rel_change_pct is None
+    assert comparison.verdict == DriftVerdict.INSUFFICIENT_DATA
+    assert report.regressions_count == 0
     comp = report.comparisons[0]
     assert comp.verdict == DriftVerdict.INSUFFICIENT_DATA
     assert comp.confidence == "INSUFFICIENT_DATA"

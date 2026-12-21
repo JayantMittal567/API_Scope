@@ -113,3 +113,36 @@ def test_stage_a_explicit_destructive_false_is_respected():
     assert policy.allow_mutations and not policy.allow_destructive
     assert policy.clone(mode=ExecutionMode.PERMIT_MUTATIONS).allow_mutations
     assert not policy.clone(mode=ExecutionMode.PERMIT_MUTATIONS).allow_destructive
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "credential", "risk"),
+    [
+        (
+            "DELETE",
+            "https://api.example.com/items?tenant_key=synthetic-query-secret",
+            "synthetic-query-secret",
+            "DESTRUCTIVE",
+        ),
+        (
+            "DELETE",
+            "https://api.example.com/items/synthetic-path-secret",
+            "synthetic-path-secret",
+            "DESTRUCTIVE",
+        ),
+    ],
+)
+def test_policy_denial_diagnostic_omits_url_and_credentials(
+    method, url, credential, risk
+):
+    policy = ExecutionSafetyPolicy.read_only()
+    result = policy.evaluate(request=SimpleNamespace(method=method, url=url))
+
+    assert not result.permitted
+    assert result.risk.value == risk
+    assert result.reason is not None
+    assert method in result.reason
+    assert risk in result.reason
+    assert policy.mode.value in result.reason
+    assert credential not in result.reason
+    assert url not in result.reason

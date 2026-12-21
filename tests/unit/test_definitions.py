@@ -24,6 +24,8 @@ from apiscope.core.executor import RequestExecutor, TargetAccessPolicy
 from apiscope.core.models import (
     ApiKeyAuth,
     ApiKeyLocation,
+    BasicAuth,
+    BearerAuth,
     BodyType,
     HttpMethod,
     HttpRequest,
@@ -47,6 +49,9 @@ from apiscope.definitions.models import (
 from apiscope.definitions.yaml_loader import (
     load_test_definition,
     parse_test_definition,
+)
+from apiscope.generators.service import (
+    test_definition_to_dict as _test_definition_to_dict,
 )
 
 # ============================================================================
@@ -1119,3 +1124,23 @@ class TestApiKeyAuthConversion:
             policy=TargetAccessPolicy(allowed_hosts=["api.example.com"]),
         )
         assert executor.execute(http_req).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        BearerAuth("{{token_ref}}"),
+        BasicAuth("{{user_ref}}", "{{password_ref}}"),
+        ApiKeyAuth("X-Key", "{{key_ref}}", ApiKeyLocation.QUERY),
+    ],
+)
+def test_structured_auth_survives_definition_serialization(auth) -> None:
+    definition = TestDefinition(
+        name="auth round trip",
+        module="auth",
+        request=TestRequestDefinition(
+            method=HttpMethod.GET, url="https://api.example.com", auth=auth
+        ),
+    )
+    parsed = parse_test_definition(_test_definition_to_dict(definition))
+    assert parsed.request.auth == auth

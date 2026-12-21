@@ -11,13 +11,17 @@ import contextlib
 import json
 import os
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Annotated, Any
 
+import click
 import typer
 import yaml
 
 import apiscope
+from apiscope.analysis.analysis_context import load_analysis_context
+from apiscope.analysis.assistant_service import answer
 from apiscope.analysis.endpoint_inventory import (
     EndpointInventoryReport,
     EndpointInventoryService,
@@ -28,6 +32,7 @@ from apiscope.analysis.latency_drift import (
     LatencyDriftAnalyzer,
     LatencyDriftReport,
 )
+from apiscope.analysis.quality_gate import GatePolicy, evaluate_quality_gate
 from apiscope.analysis.silent_failure_service import (
     SilentFailureReport,
     SilentFailureService,
@@ -88,6 +93,11 @@ from apiscope.orchestration import (
 from apiscope.planning.approval_service import ApprovalError, PlanningApprovalService
 from apiscope.planning.models import ScenarioOrigin, TestPlan
 from apiscope.planning.service import TestPlanningService
+from apiscope.reports.analysis_export import (
+    analysis_document,
+    render_json,
+    render_markdown,
+)
 from apiscope.reports.report_service import ReportService
 from apiscope.trust import (
     DiagnosticVerdict,
@@ -152,6 +162,30 @@ def _cli_plan_with_approvals(plan_path: Path) -> TestPlan:
     return result
 
 
+class _A6AwareCommand(typer.core.TyperCommand):
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        try:
+            return super().parse_args(ctx, args)
+        except click.ClickException:
+            if self.name in {"gate", "export-analysis"}:
+                typer.echo(json.dumps({"error": "invalid_a6_argument"}), err=True)
+                raise click.exceptions.Exit(EXIT_TOOL_ERROR) from None
+            raise
+
+
+class _A6AwareGroup(typer.core.TyperGroup):
+    command_class = _A6AwareCommand
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except click.ClickException:
+            if ctx.invoked_subcommand in {"gate", "export-analysis"}:
+                typer.echo(json.dumps({"error": "invalid_a6_argument"}), err=True)
+                raise click.exceptions.Exit(EXIT_TOOL_ERROR) from None
+            raise
+
+
 app = typer.Typer(
     name="apiscope",
     help=(
@@ -160,6 +194,7 @@ app = typer.Typer(
     ),
     add_completion=False,
     no_args_is_help=True,
+    cls=_A6AwareGroup,
 )
 
 _STARTER_ENV_YAML = """name: "development"
@@ -774,6 +809,8 @@ def run(
             module=module,
             tags=tag,
             data_file=data_file,
+            environment_file=env_file,
+            base_dir=effective_base,
             include_proposed=include_proposed,
             allow_mutation=allow_mutation,
         )
@@ -4205,6 +4242,224 @@ def run_benchmark_command(
     except Exception as err:
         typer.echo(f"Error: {err}", err=True)
         raise typer.Exit(code=EXIT_TOOL_ERROR) from err
+
+
+def _analysis_context(
+    run_id: str | None,
+    db: Path | None,
+    baseline: str | None,
+    spec: str | None,
+    module: str | None,
+    mutation: str | None,
+):
+    if not isinstance(run_id, str) or not isinstance(db, Path):
+        raise ValueError("invalid_selector")
+    return load_analysis_context(
+        db,
+        Path.cwd(),
+        run_id,
+        baseline_run_id=baseline,
+        spec_path=spec,
+        module=module,
+        mutation_report_id=mutation,
+    )
+
+
+def _parse_a6_policy_values(
+    max_unverified_passes: str,
+    max_regressions: str,
+    min_verified_coverage_pct: str | None,
+    min_oracle_kill_score: str | None,
+) -> dict[str, Any]:
+    def count(raw: str) -> int:
+        if not raw.isascii() or not raw.isdigit() or len(raw) > 7:
+            raise ValueError("invalid_policy")
+        value = int(raw)
+        if value > 1_000_000:
+            raise ValueError("invalid_policy")
+        return value
+
+    def percentage(raw: str | None) -> float | None:
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (ValueError, OverflowError):
+            raise ValueError("invalid_policy") from None
+        if not __import__("math").isfinite(value) or not 0 <= value <= 100:
+            raise ValueError("invalid_policy")
+        return value
+
+    return {
+        "max_unverified_passes": count(max_unverified_passes),
+        "max_regressions": count(max_regressions),
+        "min_verified_coverage_pct": percentage(min_verified_coverage_pct),
+        "min_oracle_kill_score": percentage(min_oracle_kill_score),
+    }
+
+
+def _analysis_output_path(output: Path, format: str) -> Path:
+    workspace = Path.cwd().absolute()
+    raw = output.expanduser()
+    if ".." in raw.parts:
+        raise ValueError("unsafe_output_path")
+    lexical = raw if raw.is_absolute() else workspace / raw
+    try:
+        relative = lexical.relative_to(workspace)
+    except ValueError:
+        raise ValueError("unsafe_output_path") from None
+    cursor = workspace
+    for component in relative.parts[:-1]:
+        cursor = cursor / component
+        if cursor.is_symlink() or not cursor.is_dir():
+            raise ValueError("unsafe_output_path")
+    destination = workspace / relative
+    if destination.is_symlink():
+        raise ValueError("unsafe_output_path")
+    expected = ".json" if format == "json" else ".md"
+    if destination.suffix.casefold() != expected:
+        raise ValueError("invalid_output_extension")
+    if destination.exists():
+        raise ValueError("unsafe_output_path")
+    if not destination.parent.is_dir():
+        raise ValueError("unsafe_output_path")
+    return destination
+
+
+@app.command("gate", cls=_A6AwareCommand)
+def gate_command(
+    run_id: str | None = typer.Option(None, "--run-id"),
+    db: Path | None = typer.Option(None, "--db"),  # noqa: B008
+    format: str = typer.Option("json", "--format"),
+    baseline_run_id: str | None = typer.Option(None, "--baseline-run-id"),
+    spec_path: str | None = typer.Option(None, "--spec-path"),
+    module: str | None = typer.Option(None, "--module"),
+    mutation_report_id: str | None = typer.Option(None, "--mutation-report-id"),
+    require_baseline: bool = typer.Option(False, "--require-baseline"),
+    allow_blocked: bool = typer.Option(False, "--allow-blocked"),
+    max_unverified_passes: str = typer.Option("0"),
+    max_regressions: str = typer.Option("0"),
+    min_verified_coverage_pct: str | None = typer.Option(None),
+    min_oracle_kill_score: str | None = typer.Option(None),
+) -> None:
+    """Evaluate the deterministic release quality gate."""
+    try:
+        if format not in {"json", "markdown"}:
+            raise ValueError("invalid_format")
+        parsed = _parse_a6_policy_values(
+            max_unverified_passes,
+            max_regressions,
+            min_verified_coverage_pct,
+            min_oracle_kill_score,
+        )
+        policy = GatePolicy.from_mapping(
+            {
+                "require_baseline": require_baseline,
+                "allow_blocked": allow_blocked,
+                **parsed,
+            }
+        )
+        ctx = _analysis_context(
+            run_id, db, baseline_run_id, spec_path, module, mutation_report_id
+        )
+        mutation = answer(ctx, "mutation_survivors")["evidence"].get("mutation")
+        result = evaluate_quality_gate(
+            ctx.run,
+            policy,
+            comparison=ctx.comparison,
+            coverage=ctx.coverage,
+            mutation=mutation,
+        )
+        if format == "json":
+            typer.echo(json.dumps(result, allow_nan=False, separators=(",", ":")))
+        else:
+            typer.echo(f"# Quality gate: {result['verdict']}\n")
+            for criterion in result["criteria"]:
+                typer.echo(
+                    f"- **{criterion['criterion_id']} — {criterion['verdict']}**: {criterion['explanation']}"
+                )
+        raise typer.Exit(
+            EXIT_OK
+            if result["verdict"] == "PASS"
+            else EXIT_TEST_FAILURE
+            if result["verdict"] == "FAIL"
+            else EXIT_WARNINGS_STRICT
+        )
+    except typer.Exit:
+        raise
+    except ValueError:
+        typer.echo(json.dumps({"error": "invalid_a6_argument"}), err=True)
+        raise typer.Exit(EXIT_TOOL_ERROR) from None
+    except Exception:
+        typer.echo(json.dumps({"error": "analysis_unavailable"}), err=True)
+        raise typer.Exit(EXIT_TOOL_ERROR) from None
+
+
+@app.command("export-analysis", cls=_A6AwareCommand)
+def export_analysis_command(
+    run_id: str | None = typer.Option(None, "--run-id"),
+    db: Path | None = typer.Option(None, "--db"),  # noqa: B008
+    format: str = typer.Option("json", "--format"),
+    output: Path | None = typer.Option(None, "--output"),  # noqa: B008
+    baseline_run_id: str | None = typer.Option(None, "--baseline-run-id"),
+    spec_path: str | None = typer.Option(None, "--spec-path"),
+    module: str | None = typer.Option(None, "--module"),
+    mutation_report_id: str | None = typer.Option(None, "--mutation-report-id"),
+    require_baseline: bool = typer.Option(False, "--require-baseline"),
+    allow_blocked: bool = typer.Option(False, "--allow-blocked"),
+    max_unverified_passes: str = typer.Option("0"),
+    max_regressions: str = typer.Option("0"),
+    min_verified_coverage_pct: str | None = typer.Option(None),
+    min_oracle_kill_score: str | None = typer.Option(None),
+) -> None:
+    """Export an allowlisted analysis document as JSON or Markdown."""
+    try:
+        if format not in {"json", "markdown"}:
+            raise ValueError("invalid_format")
+        parsed = _parse_a6_policy_values(
+            max_unverified_passes,
+            max_regressions,
+            min_verified_coverage_pct,
+            min_oracle_kill_score,
+        )
+        policy = GatePolicy.from_mapping(
+            {
+                "require_baseline": require_baseline,
+                "allow_blocked": allow_blocked,
+                **parsed,
+            }
+        )
+        ctx = _analysis_context(
+            run_id, db, baseline_run_id, spec_path, module, mutation_report_id
+        )
+        document = analysis_document(ctx, policy)
+        content = (
+            render_json(document) if format == "json" else render_markdown(document)
+        )
+        if output is None:
+            typer.echo(content)
+            return
+        selected = _analysis_output_path(output, format)
+        import os
+
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=".apiscope-analysis-", dir=selected.parent
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temporary, selected)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except ValueError:
+        typer.echo(json.dumps({"error": "invalid_a6_argument"}), err=True)
+        raise typer.Exit(EXIT_TOOL_ERROR) from None
+    except Exception:
+        typer.echo(json.dumps({"error": "export_failed"}), err=True)
+        raise typer.Exit(EXIT_TOOL_ERROR) from None
 
 
 def main() -> None:
