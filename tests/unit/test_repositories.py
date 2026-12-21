@@ -294,7 +294,13 @@ def test_new_timeout_and_assertion_evaluation_evidence_roundtrip(
     from dataclasses import replace
 
     failed = replace(failed, assertion_passed=False, assertion_evaluation_error=False)
-    errored = replace(errored, assertion_passed=None, assertion_evaluation_error=True)
+    failed = replace(failed, policy_blocked=False)
+    errored = replace(
+        errored,
+        assertion_passed=None,
+        assertion_evaluation_error=True,
+        policy_blocked=True,
+    )
     run = RunResult(
         "evidence-run",
         "test",
@@ -316,6 +322,8 @@ def test_new_timeout_and_assertion_evaluation_evidence_roundtrip(
     assert stored.results[0].assertion_evaluation_error is False
     assert stored.results[1].assertion_passed is None
     assert stored.results[1].assertion_evaluation_error is True
+    assert stored.results[0].policy_blocked is False
+    assert stored.results[1].policy_blocked is True
     assert stored.results[1].assertion_results[0]["evaluation_error"] is True
 
 
@@ -770,6 +778,7 @@ def test_run_provenance_roundtrips_and_legacy_rows_remain_unknown(
         assert old.results[0].parameter_fingerprint is None
         assert old.results[0].assertion_passed is None
         assert old.results[0].assertion_evaluation_error is None
+        assert old.results[0].policy_blocked is None
 
         now = datetime(2026, 1, 2, tzinfo=UTC)
         case = _make_dummy_case("new", "api", CaseStatus.PASSED)
@@ -778,6 +787,7 @@ def test_run_provenance_roundtrips_and_legacy_rows_remain_unknown(
             source_ref="suites/api.yaml",
             source_fingerprint="a" * 64,
             parameter_fingerprint="b" * 64,
+            policy_blocked=False,
         )
         repo.save_run(
             RunResult(
@@ -805,6 +815,7 @@ def test_run_provenance_roundtrips_and_legacy_rows_remain_unknown(
         assert fetched.results[0].source_ref == "suites/api.yaml"
         assert fetched.results[0].source_fingerprint == "a" * 64
         assert fetched.results[0].parameter_fingerprint == "b" * 64
+        assert fetched.results[0].policy_blocked is False
         with manager.connection() as conn:
             initialize_schema(conn)
     finally:

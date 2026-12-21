@@ -58,7 +58,7 @@ class CaseResult:
     source_ref: str | None = None
     source_fingerprint: str | None = None
     parameter_fingerprint: str | None = None
-    policy_blocked: bool = False
+    policy_blocked: bool | None = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert result to a 100% JSON-serializable dictionary."""
@@ -88,6 +88,7 @@ class CaseResult:
             "dispatch_attempted": self.dispatch_attempted,
             "assertion_passed": self.assertion_passed,
             "assertion_evaluation_error": self.assertion_evaluation_error,
+            "policy_blocked": self.policy_blocked,
             "source_ref": self.source_ref,
         }
 

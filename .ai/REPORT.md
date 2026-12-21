@@ -1,3 +1,22 @@
+# 2026-12-21 — A5 Directed Final Acceptance Repairs
+- Fixed latency identity projection and full-scope aggregate statistics; tightened shared blocked/failed evidence, mutation navigation allowlist/size validation, run-list duration/provenance projection, zero-baseline latency verdicts, and bounded operation-only OpenAPI reference processing.
+- Added regressions for exact latency identity and fingerprint secrecy, a 1,001-group tail regression, blocked contradictory evidence and coverage failure classes, corrupt oversized/extra-key navigation with valid sibling isolation, nonfinite run listing, zero baseline, and aggregate reference budget.
+- Affected A5/repository/job/latency/OpenAPI/API/RunService/inventory tests: 143 passed. Scoped Ruff/format, compilation and CRLF-aware diff checks passed.
+- Prior full repository gate remains 1,288 passed, 1 skipped; it predates this directed follow-up and was not rerun per request.
+- Fresh archive: E:\APIScope\ApiScope-Phase-A5-Final-Review.zip; no stage, commit, push, reset, stash, or clean.
+
+# 2026-12-21 — A5 Consolidated Final Corrections
+- Corrected conservative shared execution evidence, exact source case indexes, one-to-one parameter matching, reusable latency statistics, coverage attribution/rollups, strict mutation navigation validation, non-initializing SQLite reads, and pre-hydration/detail/spec bounds.
+- Added regressions for contradictory/legacy evidence, RunService extraction and assertionless outcomes, filtered navigation, duplicate/mixed identities, parameterized latency, bounded comparison details, unsafe metadata, read-only GETs, and exact 503/413 contracts.
+- Focused A5/repository/job/API/RunService/latency/inventory gate: 130 passed before final full-suite run. Final full suite: 1,288 passed, 1 skipped in 186.92s. Ruff check passed; format check passed (243 files); compileall and CRLF-aware diff check passed.
+- Review archive requested at E:\APIScope\ApiScope-Phase-A5-Corrected-Review.zip; no stage, commit, push, reset, stash, or clean.
+
+# 2026-12-21 — Phase A5 Run Comparison, Coverage and Mutation Evidence
+- Added nullable policy-blocked evidence persistence, bounded run summaries, exact run-scoped mutation-report lookup with corrupt-report isolation, and read-only authenticated run comparison/coverage APIs.
+- Added deterministic comparison identities/outcomes/context, safe navigation, per-case latency deltas with grouped LatencyDriftAnalyzer statistics, and method-aware current-workspace OpenAPI operation coverage with distinct rollups and separate mutation evidence.
+- Focused A5 persistence, comparison, coverage, API, latency and endpoint-inventory regressions: 74 passed. Final full suite: 1,275 passed, 1 skipped; Ruff, format (243 files), compileall and CRLF-aware diff check passed.
+- A6 assistant/release readiness/exports, A7 conditional Gemini analysis, frontend work and deployment remain deferred; no Git staging/history operation was performed.
+
 # 2026-12-21 — Policy Denial Diagnostic Confidentiality
 - Removed raw request URLs from shared execution-policy denial text; diagnostics retain safe method, risk, policy mode, and concise denial explanation.
 - Added custom query API-key and URL-path credential regressions: Manual Lab returns 403 without dispatch or credential disclosure; a persisted RunService denial retains safe `skip_reason` and `dispatch_attempted=false`.

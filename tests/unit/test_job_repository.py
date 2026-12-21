@@ -488,6 +488,49 @@ def test_atomic_mutation_report_completion_and_null_run_reference(repo):
         )
 
 
+@pytest.mark.parametrize(
+    "source_ref",
+    [
+        "../secret.yaml",
+        "C:/secret.yaml",
+        "\\\\server\\share.yaml",
+        "/private/suite.yaml",
+    ],
+)
+def test_mutation_navigation_rejects_unsafe_source_refs(repo, source_ref):
+    _mutation_job(repo)
+    running = repo.claim_next_queued()
+    with pytest.raises(JobPayloadError):
+        repo.complete_mutation_campaign(
+            running.job_id,
+            "5e7006b1-1172-4b62-b149-92cdb77a9b3e",
+            None,
+            _mutation_report(),
+            {
+                "mutation_report_id": "5e7006b1-1172-4b62-b149-92cdb77a9b3e",
+                "run_id": None,
+                "oracle_kill_score": 100.0,
+                "complete": True,
+                "candidate_count": 1,
+                "killed_count": 1,
+                "survived_count": 0,
+                "excluded_count": 0,
+                "reason_code": None,
+            },
+            target_navigation=[
+                {
+                    "target_id": "target",
+                    "test_name": "case",
+                    "module": "api",
+                    "row_index": 0,
+                    "ordinal": 0,
+                    "source_ref": source_ref,
+                    "source_fingerprint": "a" * 64,
+                }
+            ],
+        )
+
+
 def test_mutation_report_completion_rolls_back_on_terminal_event_failure(repo):
     job = _mutation_job(repo)
     running = repo.claim_next_queued()
@@ -576,6 +619,74 @@ def test_corrupt_persisted_mutation_report_fails_closed(repo):
     with pytest.raises(JobPersistenceError, match="Stored mutation report is invalid"):
         repo.get_mutation_report(report_id)
     assert repo.get_job(job.job_id).status == "COMPLETED"
+
+
+def test_mutation_navigation_size_and_allowlist_corruption_isolated(repo):
+    import json
+
+    with repo.db_manager.connection() as conn:
+        conn.execute(
+            "INSERT INTO runs(run_id,started_at,finished_at,duration_ms,total_tests,passed_tests,failed_tests,error_tests,skipped_tests) VALUES('nav-run','a','a',0,0,0,0,0,0)"
+        )
+
+    report_ids = [
+        "5e7006b1-1172-4b62-b149-92cdb77a9b41",
+        "5e7006b1-1172-4b62-b149-92cdb77a9b42",
+        "5e7006b1-1172-4b62-b149-92cdb77a9b43",
+    ]
+    nav = [
+        {
+            "target_id": "target",
+            "test_name": "case",
+            "module": "api",
+            "row_index": 0,
+            "ordinal": 0,
+            "source_ref": "suite.yaml",
+            "source_fingerprint": "a" * 64,
+        }
+    ]
+    for report_id in report_ids:
+        _mutation_job(repo)
+        running = repo.claim_next_queued()
+        repo.complete_mutation_campaign(
+            running.job_id,
+            report_id,
+            "nav-run",
+            _mutation_report(),
+            {
+                "mutation_report_id": report_id,
+                "run_id": "nav-run",
+                "oracle_kill_score": 100.0,
+                "complete": True,
+                "candidate_count": 1,
+                "killed_count": 1,
+                "survived_count": 0,
+                "excluded_count": 0,
+                "reason_code": None,
+            },
+            target_navigation=nav,
+        )
+    with repo.db_manager.connection() as conn:
+        conn.execute(
+            "UPDATE mutation_reports SET target_navigation_json=? WHERE report_id=?",
+            (
+                json.dumps([{**nav[0], "test_id": {"secret": "private"}}]),
+                report_ids[0],
+            ),
+        )
+        conn.execute(
+            "UPDATE mutation_reports SET target_navigation_json=? WHERE report_id=?",
+            (json.dumps(nav) + " " * (256 * 1024), report_ids[1]),
+        )
+    records, truncated = repo.list_mutation_reports_for_run("nav-run")
+    assert truncated is False
+    by_id = {
+        record["report_id"] if isinstance(record, dict) else record.report_id: record
+        for record in records
+    }
+    assert by_id[report_ids[0]]["integrity_status"] == "corrupt"
+    assert by_id[report_ids[1]]["integrity_status"] == "corrupt"
+    assert by_id[report_ids[2]].target_navigation == nav
 
 
 def test_mutation_cancellation_wins_atomic_report_completion(repo):

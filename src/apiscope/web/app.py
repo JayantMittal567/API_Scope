@@ -84,6 +84,7 @@ from apiscope.planning.approval_service import (
 )
 from apiscope.planning.service import TestPlanningService
 from apiscope.reports.report_service import ReportFormat, ReportService
+from apiscope.web.analysis_api import create_analysis_router
 from apiscope.web.auth import (
     SESSION_COOKIE,
     hash_password,
@@ -488,6 +489,13 @@ def create_web_app(
         lifespan=lifespan,
     )
 
+    @app.middleware("http")
+    async def analysis_no_store(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path in {"/api/runs", "/api/runs/compare", "/api/coverage"}:
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.exception_handler(RequestValidationError)
     async def safe_validation_error(_request: Request, exc: RequestValidationError):
         def json_safe(value: Any) -> Any:
@@ -504,6 +512,7 @@ def create_web_app(
         return JSONResponse({"detail": json_safe(exc.errors())}, status_code=422)
 
     app.include_router(create_jobs_router(cfg))
+    app.include_router(create_analysis_router(cfg))
     app.include_router(
         create_suite_router(cfg.base_dir.resolve(), csrf_secret.encode())
     )

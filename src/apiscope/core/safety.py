@@ -406,7 +406,7 @@ class ExecutionSafetyPolicy:
                         method_str,
                         intrinsic if risk == OperationRisk.READ_ONLY else risk,
                         self.mode,
-                        "the production environment floor",
+                        "the designated production environment floor",
                     ),
                 )
 
@@ -423,7 +423,7 @@ class ExecutionSafetyPolicy:
                     method_str,
                     risk,
                     self.mode,
-                    "the conservative operation policy",
+                    "UNKNOWN risk classification is blocked under the conservative operation policy",
                 ),
             )
 
@@ -436,7 +436,7 @@ class ExecutionSafetyPolicy:
                     method_str,
                     risk,
                     self.mode,
-                    "the destructive-operation restriction",
+                    "operation classified as DESTRUCTIVE; authorize via --allow-mutation in a designated non-production environment",
                 ),
             )
 
@@ -448,7 +448,7 @@ class ExecutionSafetyPolicy:
                     method_str,
                     risk,
                     self.mode,
-                    "the mutation authorization requirement",
+                    "operation classified as MUTATING; authorize via --allow-mutation in a designated non-production environment",
                 ),
             )
 

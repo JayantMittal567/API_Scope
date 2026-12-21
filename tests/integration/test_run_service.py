@@ -310,6 +310,9 @@ def test_broken_chain_skips_dependent_step_but_runs_independent_step() -> None:
 
     # Step 1 failed
     assert run_result.results[0].status == CaseStatus.FAILED
+    from apiscope.analysis.run_metrics import case_evidence
+
+    assert case_evidence(run_result.results[0])["outcome"] == "extraction_failure"
 
     # Step 2 skipped because upstream item_id failed
     assert run_result.results[1].status == CaseStatus.SKIPPED
@@ -721,6 +724,9 @@ def test_run_service_empty_assertions_fails_unverified() -> None:
     assert run_result.failed_tests == 1
     assert run_result.results[0].status == CaseStatus.FAILED
     assert "unverified" in run_result.results[0].error_message.lower()
+    from apiscope.analysis.run_metrics import case_evidence
+
+    assert case_evidence(run_result.results[0])["outcome"] == "unverified_failure"
 
 
 def test_run_service_nested_list_and_templated_dict_keys() -> None:

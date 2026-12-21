@@ -93,6 +93,91 @@ JOB_RESULT_MAX = 16384
 JOB_EVENT_DATA_MAX = 8192
 
 
+def validate_target_navigation(value: Any) -> list[dict[str, Any]] | None:
+    """Validate bounded target navigation before persistence or public projection."""
+    if value is None:
+        return None
+    required = {
+        "target_id",
+        "test_name",
+        "module",
+        "row_index",
+        "ordinal",
+        "source_ref",
+        "source_fingerprint",
+    }
+    allowed = required
+    if not isinstance(value, list) or len(value) > 1000:
+        raise ValueError("invalid target navigation")
+    seen: set[str] = set()
+    normalized = []
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or not set(item) <= allowed
+            or not required <= set(item)
+        ):
+            raise ValueError("invalid target navigation")
+        if not all(
+            isinstance(item[k], str) and item[k]
+            for k in ("target_id", "test_name", "module")
+        ):
+            raise ValueError("invalid target navigation")
+        if item["target_id"] in seen:
+            raise ValueError("invalid target navigation")
+        seen.add(item["target_id"])
+        if item["row_index"] is not None and (
+            type(item["row_index"]) is not int or item["row_index"] < 0
+        ):
+            raise ValueError("invalid target navigation")
+        if type(item["ordinal"]) is not int or item["ordinal"] < 0:
+            raise ValueError("invalid target navigation")
+        ref = item["source_ref"]
+        if ref is not None and (
+            not isinstance(ref, str)
+            or not ref
+            or len(ref) > 512
+            or "\\" in ref
+            or "\x00" in ref
+            or ref.startswith("/")
+            or ".." in ref.split("/")
+            or ":" in ref.split("/", 1)[0]
+        ):
+            raise ValueError("invalid target navigation")
+        if item["source_fingerprint"] is not None and not isinstance(
+            item["source_fingerprint"], str
+        ):
+            raise ValueError("invalid target navigation")
+        normalized.append(dict(item))
+    return normalized
+
+
+def _public_duration(value: Any) -> float | int | None:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _source_provenance_available(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(path, str)
+            and bool(path)
+            and isinstance(fingerprint, str)
+            and bool(fingerprint)
+            for path, fingerprint in value.items()
+        )
+    )
+
+
 class JobError(Exception):
     """Base exception for job persistence contracts."""
 
@@ -396,6 +481,10 @@ def _migrate_case_results_columns(conn: sqlite3.Connection) -> None:
             "dispatch_attempted",
             "ALTER TABLE case_results ADD COLUMN dispatch_attempted INTEGER",
         ),
+        (
+            "policy_blocked",
+            "ALTER TABLE case_results ADD COLUMN policy_blocked INTEGER",
+        ),
         ("source_ref", "ALTER TABLE case_results ADD COLUMN source_ref TEXT"),
         (
             "source_fingerprint",
@@ -660,6 +749,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
             response_body TEXT NOT NULL DEFAULT '',
             correlation_id TEXT NOT NULL DEFAULT '',
             dispatch_attempted INTEGER,
+            policy_blocked INTEGER,
             FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE CASCADE
         );
         """
@@ -992,10 +1082,11 @@ class SessionRepository:
 class JobRepository:
     """Transactional SQLite persistence for asynchronous job state and events."""
 
-    def __init__(self, db_manager: DatabaseManager) -> None:
+    def __init__(self, db_manager: DatabaseManager, *, initialize: bool = True) -> None:
         self.db_manager = db_manager
-        with db_manager.connection() as conn:
-            initialize_schema(conn)
+        if initialize and not db_manager.read_only:
+            with db_manager.connection() as conn:
+                initialize_schema(conn)
 
     @contextmanager
     def _connection(self):
@@ -1547,38 +1638,10 @@ class JobRepository:
         _validate_mutation_report_shape(report)
         encoded = self._json(report, 256 * 1024, "mutation report")
         summary_json = self._json(result_summary, JOB_RESULT_MAX, "result summary")
-        if target_navigation is not None and (
-            not isinstance(target_navigation, list)
-            or len(target_navigation) > 1000
-            or any(
-                not isinstance(item, dict)
-                or set(item)
-                != {
-                    "target_id",
-                    "test_name",
-                    "module",
-                    "row_index",
-                    "ordinal",
-                    "source_ref",
-                    "source_fingerprint",
-                }
-                or not isinstance(item["target_id"], str)
-                or not isinstance(item["test_name"], str)
-                or not isinstance(item["module"], str)
-                or type(item["ordinal"]) is not int
-                or item["ordinal"] < 0
-                or item["row_index"] is not None
-                and (type(item["row_index"]) is not int or item["row_index"] < 0)
-                or item["source_ref"] is not None
-                and not isinstance(item["source_ref"], str)
-                or item["source_fingerprint"] is not None
-                and not isinstance(item["source_fingerprint"], str)
-                for item in target_navigation
-            )
-            or len({item["target_id"] for item in target_navigation})
-            != len(target_navigation)
-        ):
-            raise JobPayloadError("Invalid mutation target navigation")
+        try:
+            target_navigation = validate_target_navigation(target_navigation)
+        except ValueError as exc:
+            raise JobPayloadError("Invalid mutation target navigation") from exc
         target_navigation_json = (
             self._json(target_navigation, 256 * 1024, "mutation target navigation")
             if target_navigation is not None
@@ -1679,6 +1742,25 @@ class JobRepository:
                     parse_constant=reject_constant,
                     parse_float=lambda value: _finite_json_float(value),
                 )
+                navigation_raw = row["target_navigation_json"]
+                if navigation_raw is not None and (
+                    not isinstance(navigation_raw, str)
+                    or len(navigation_raw.encode("utf-8")) > 256 * 1024
+                ):
+                    raise JobPersistenceError(
+                        "Stored mutation target navigation is invalid"
+                    )
+                navigation = (
+                    validate_target_navigation(
+                        json.loads(
+                            navigation_raw,
+                            parse_constant=reject_constant,
+                            parse_float=lambda value: _finite_json_float(value),
+                        )
+                    )
+                    if navigation_raw is not None
+                    else None
+                )
                 try:
                     _validate_mutation_report_shape(report)
                 except JobPayloadError as exc:
@@ -1701,12 +1783,55 @@ class JobRepository:
                     bool(row["complete"]),
                     report,
                     row["created_at"],
-                    json.loads(row["target_navigation_json"])
-                    if row["target_navigation_json"] is not None
-                    else None,
+                    navigation,
                 )
         except (ValueError, TypeError, UnicodeError) as exc:
             raise JobPersistenceError("Stored mutation report is invalid") from exc
+
+    def list_mutation_reports_for_run(
+        self, run_id: str, limit: int = 20
+    ) -> tuple[list[MutationReportRecord | dict[str, Any]], bool]:
+        """List validated reports linked to exactly one run, isolating corrupt rows."""
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise JobPayloadError("Mutation report limit must be between 1 and 20")
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT report_id FROM mutation_reports WHERE run_id=? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (run_id, limit + 1),
+            ).fetchall()
+        truncated = len(rows) > limit
+        records: list[MutationReportRecord | dict[str, Any]] = []
+        for row in rows[:limit]:
+            report_id = row["report_id"]
+            try:
+                record = self.get_mutation_report(report_id)
+            except JobPersistenceError:
+                records.append(
+                    {
+                        "report_id": report_id,
+                        "integrity_status": "corrupt",
+                        "oracle_kill_score": None,
+                        "target_navigation": None,
+                    }
+                )
+            else:
+                if record is not None:
+                    navigation = record.target_navigation
+                    try:
+                        navigation = validate_target_navigation(navigation)
+                    except ValueError:
+                        records.append(
+                            {
+                                "report_id": report_id,
+                                "integrity_status": "corrupt",
+                                "oracle_kill_score": None,
+                                "target_navigation": None,
+                            }
+                        )
+                    else:
+                        records.append(record)
+        return records, truncated
 
     def fail_job(
         self,
@@ -1895,15 +2020,16 @@ def check_database_readiness(db_path: str | Path) -> bool:
 class RunRepository:
     """Repository managing persistence and retrieval of test runs in SQLite."""
 
-    def __init__(self, db_manager: DatabaseManager) -> None:
+    def __init__(self, db_manager: DatabaseManager, *, initialize: bool = True) -> None:
         """Initialize RunRepository and verify schema existence.
 
         Args:
             db_manager: DatabaseManager handling SQLite connections.
         """
         self.db_manager = db_manager
-        with self.db_manager.connection() as conn:
-            initialize_schema(conn)
+        if initialize and not db_manager.read_only:
+            with self.db_manager.connection() as conn:
+                initialize_schema(conn)
 
     def save_run(self, run_result: RunResult, has_warnings: bool = False) -> str:
         """Persist a RunResult, its cases, and assertion results atomically.
@@ -1967,11 +2093,11 @@ class RunRepository:
                         elapsed_ms, request_headers_json, response_headers_json,
                         extracted_variables_json, extraction_errors_json,
                         error_message, skip_reason, row_index, response_body,
-                        correlation_id, dispatch_attempted, source_ref,
+                        correlation_id, dispatch_attempted, policy_blocked, source_ref,
                         source_fingerprint, parameter_fingerprint
                         , assertion_passed, assertion_evaluation_error
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -2003,6 +2129,11 @@ class RunRepository:
                             None
                             if getattr(case, "dispatch_attempted", None) is None
                             else (1 if case.dispatch_attempted else 0)
+                        ),
+                        (
+                            None
+                            if getattr(case, "policy_blocked", None) is None
+                            else (1 if case.policy_blocked else 0)
                         ),
                         case.source_ref,
                         case.source_fingerprint,
@@ -2048,7 +2179,13 @@ class RunRepository:
 
         return run_result.run_id
 
-    def get_run(self, run_id: str) -> RunResult | None:
+    def get_run(
+        self,
+        run_id: str,
+        *,
+        max_cases: int | None = None,
+        include_assertions: bool = True,
+    ) -> RunResult | None:
         """Retrieve a complete RunResult by unique run_id.
 
         Args:
@@ -2064,6 +2201,15 @@ class RunRepository:
             if not run_row:
                 return None
 
+            if (
+                max_cases is not None
+                and conn.execute(
+                    "SELECT COUNT(*) FROM case_results WHERE run_id = ?", (run_id,)
+                ).fetchone()[0]
+                > max_cases
+            ):
+                raise ValueError("analysis_limit_exceeded")
+
             case_rows = conn.execute(
                 "SELECT * FROM case_results WHERE run_id = ? ORDER BY case_order ASC",
                 (run_id,),
@@ -2072,11 +2218,15 @@ class RunRepository:
             case_results: list[CaseResult] = []
             for c_row in case_rows:
                 case_id = c_row["id"]
-                a_rows = conn.execute(
-                    "SELECT * FROM assertion_results WHERE case_result_id = ? "
-                    "ORDER BY assertion_order ASC",
-                    (case_id,),
-                ).fetchall()
+                a_rows = (
+                    conn.execute(
+                        "SELECT * FROM assertion_results WHERE case_result_id = ? "
+                        "ORDER BY assertion_order ASC",
+                        (case_id,),
+                    ).fetchall()
+                    if include_assertions
+                    else []
+                )
 
                 assertion_dicts: list[dict[str, Any]] = []
                 for a_row in a_rows:
@@ -2136,6 +2286,11 @@ class RunRepository:
                             None
                             if dict(c_row).get("dispatch_attempted") is None
                             else bool(dict(c_row)["dispatch_attempted"])
+                        ),
+                        policy_blocked=(
+                            None
+                            if dict(c_row).get("policy_blocked") is None
+                            else bool(c_row["policy_blocked"])
                         ),
                         assertion_passed=(
                             None
@@ -2234,7 +2389,10 @@ class RunRepository:
                     SELECT DISTINCT r.run_id, r.environment_name, r.started_at,
                            r.finished_at, r.duration_ms, r.total_tests,
                            r.passed_tests, r.failed_tests, r.error_tests,
-                           r.skipped_tests, r.has_warnings
+                           r.skipped_tests, r.has_warnings, r.timed_out,
+                           r.source_fingerprints_json, r.environment_fingerprint,
+                           r.selection_fingerprint,
+                           (SELECT COUNT(*) FROM mutation_reports mr WHERE mr.run_id=r.run_id) AS mutation_report_count
                     FROM runs r
                     JOIN case_results c ON r.run_id = c.run_id
                     WHERE LOWER(c.module) = LOWER(?)
@@ -2246,11 +2404,14 @@ class RunRepository:
             else:
                 rows = conn.execute(
                     """
-                    SELECT run_id, environment_name, started_at, finished_at,
-                           duration_ms, total_tests, passed_tests, failed_tests,
-                           error_tests, skipped_tests, has_warnings
-                    FROM runs
-                    ORDER BY started_at DESC, rowid DESC
+                    SELECT r.run_id, r.environment_name, r.started_at, r.finished_at,
+                           r.duration_ms, r.total_tests, r.passed_tests, r.failed_tests,
+                           r.error_tests, r.skipped_tests, r.has_warnings, r.timed_out,
+                           r.source_fingerprints_json, r.environment_fingerprint,
+                           r.selection_fingerprint,
+                           (SELECT COUNT(*) FROM mutation_reports mr WHERE mr.run_id=r.run_id) AS mutation_report_count
+                    FROM runs r
+                    ORDER BY r.started_at DESC, r.rowid DESC
                     LIMIT ?
                     """,
                     (limit,),
@@ -2262,13 +2423,22 @@ class RunRepository:
                 "environment_name": r["environment_name"],
                 "started_at": r["started_at"],
                 "finished_at": r["finished_at"],
-                "duration_ms": r["duration_ms"],
+                "duration_ms": _public_duration(r["duration_ms"]),
                 "total_tests": r["total_tests"],
                 "passed_tests": r["passed_tests"],
                 "failed_tests": r["failed_tests"],
                 "error_tests": r["error_tests"],
                 "skipped_tests": r["skipped_tests"],
                 "has_warnings": bool(r["has_warnings"]),
+                "timed_out": None if r["timed_out"] is None else bool(r["timed_out"]),
+                "source_provenance_available": _source_provenance_available(
+                    r["source_fingerprints_json"]
+                ),
+                "environment_provenance_available": r["environment_fingerprint"]
+                is not None,
+                "selection_provenance_available": r["selection_fingerprint"]
+                is not None,
+                "mutation_report_count": r["mutation_report_count"],
             }
             for r in rows
         ]
