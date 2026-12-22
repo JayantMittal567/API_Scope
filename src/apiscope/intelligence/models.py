@@ -544,3 +544,86 @@ class ProjectIntelligenceReport:
             sensitive_fields_denylist=sensitive_fields,
             notes=notes,
         )
+
+
+def profile_to_intelligence_report(
+    profile: ProjectProfile,
+) -> ProjectIntelligenceReport:
+    """Adapt validated ProjectProfile context into ProjectIntelligenceReport.
+
+    Maps only explicitly supported roles, state transitions, and business
+    invariants, recording explicit limitation warnings for free-text notes,
+    sensitive field denylists, and IDOR configurations not tested offline.
+    """
+    evidence = [
+        EvidenceReference(
+            source_type=EvidenceSourceType.USER_INPUT,
+            source_ref="profile.yaml",
+            snippet=f"project={profile.project_name}, domain={profile.domain}",
+            confidence=1.0,
+            explanation="User-supplied validated project profile.",
+        )
+    ]
+    warnings: list[str] = []
+    roles: list[str] = []
+    role_rules: list[dict[str, Any]] = []
+    for role in profile.roles:
+        roles.append(role.role_name)
+        role_rules.append(role.to_dict())
+        if role.idor_check is not None:
+            warnings.append(
+                f"limitation:role_idor_not_planned_offline:{role.role_name}"
+            )
+
+    business_rules: list[DiscoveredBusinessRule] = []
+    for idx, st in enumerate(profile.state_transitions, 1):
+        business_rules.append(
+            DiscoveredBusinessRule(
+                rule_id=f"state_transition_{idx}",
+                module=profile.domain,
+                description=st.description,
+                endpoint=st.endpoint,
+                rule_type="state_transition",
+                details=st.to_dict(),
+                status=VerificationStatus.CONFIRMED,
+                evidence=list(evidence),
+            )
+        )
+    for inv in profile.business_invariants:
+        business_rules.append(
+            DiscoveredBusinessRule(
+                rule_id=inv.rule_id,
+                module=inv.module,
+                description=inv.description,
+                endpoint=inv.endpoint,
+                rule_type=inv.rule_type,
+                details=inv.to_dict(),
+                status=VerificationStatus.CONFIRMED,
+                evidence=list(evidence),
+            )
+        )
+    if profile.sensitive_fields_denylist:
+        warnings.append("limitation:sensitive_fields_denylist_requires_execution_scan")
+    if profile.notes:
+        warnings.append("limitation:free_text_profile_notes_not_converted_to_oracles")
+
+    return ProjectIntelligenceReport(
+        schema_version="1.0.0",
+        project=ProjectIdentity(
+            name=profile.project_name,
+            version="1.0",
+            description=f"Domain: {profile.domain}",
+            evidence=list(evidence),
+        ),
+        auth=DiscoveredAuthModel(
+            auth_type="configured" if roles else "none",
+            roles=roles,
+            role_rules=role_rules,
+            status=VerificationStatus.CONFIRMED
+            if roles
+            else VerificationStatus.UNKNOWN,
+            evidence=list(evidence) if roles else [],
+        ),
+        business_rules=business_rules,
+        warnings=warnings,
+    )

@@ -64,7 +64,14 @@ def _lock(path: Path) -> threading.RLock:
         return _locks.setdefault(key, threading.RLock())
 
 
-def _safe_ref(root: Path, ref: str, *, writing: bool = False) -> Path:
+def _safe_ref(
+    root: Path,
+    ref: str,
+    *,
+    writing: bool = False,
+    forbidden_dirs: set[str] | None = None,
+    forbidden_files: set[str] | None = None,
+) -> Path:
     if (
         not ref
         or Path(ref).is_absolute()
@@ -81,14 +88,27 @@ def _safe_ref(root: Path, ref: str, *, writing: bool = False) -> Path:
         ) from None
     if path.suffix.lower() not in {".yaml", ".yml"}:
         raise HTTPException(422, detail={"code": "unsupported_extension"})
-    if writing and _FORBIDDEN_DIRS.intersection(
-        part.casefold() for part in path.relative_to(root.resolve()).parts
+    rel_parts = [part.casefold() for part in path.relative_to(root.resolve()).parts]
+    blocked_dirs = _FORBIDDEN_DIRS | {d.casefold() for d in (forbidden_dirs or ())}
+    blocked_files = {f.casefold() for f in (forbidden_files or ())}
+    if rel_parts and rel_parts[-1] in blocked_files:
+        raise HTTPException(422, detail={"code": "reserved_workspace_path"})
+    if writing and blocked_dirs.intersection(rel_parts):
+        raise HTTPException(422, detail={"code": "reserved_workspace_path"})
+    if not writing and (
+        blocked_dirs.intersection(rel_parts[:-1])
+        or (rel_parts and rel_parts[-1] in blocked_files)
     ):
         raise HTTPException(422, detail={"code": "reserved_workspace_path"})
     return path
 
 
-def _bounded_yaml(raw: bytes) -> Any:
+def bounded_yaml_load(
+    raw: bytes | str,
+    *,
+    max_nodes: int = _MAX_YAML_NODES,
+    max_depth: int = _MAX_YAML_DEPTH,
+) -> Any:
     root_node = yaml.compose(raw, Loader=yaml.SafeLoader)
     stack: list[tuple[Any, int, frozenset[int]]] = [(root_node, 0, frozenset())]
     count = 0
@@ -97,7 +117,7 @@ def _bounded_yaml(raw: bytes) -> Any:
         if node is None:
             continue
         count += 1
-        if count > _MAX_YAML_NODES or depth > _MAX_YAML_DEPTH or id(node) in ancestors:
+        if count > max_nodes or depth > max_depth or id(node) in ancestors:
             raise ValueError("YAML structure exceeds supported bounds")
         next_ancestors = ancestors | {id(node)}
         children = getattr(node, "value", ())
@@ -108,6 +128,10 @@ def _bounded_yaml(raw: bytes) -> Any:
                 else:
                     stack.append((child, depth + 1, next_ancestors))
     return yaml.safe_load(raw)
+
+
+def _bounded_yaml(raw: bytes) -> Any:
+    return bounded_yaml_load(raw)
 
 
 def _revision(raw: bytes, secret: bytes) -> str:
@@ -540,9 +564,26 @@ def _restore_protected(old: Any, new: Any, key: str = "") -> Any:
     return new
 
 
-def create_suite_router(root: Path, revision_secret: bytes | None = None) -> APIRouter:
+def create_suite_router(
+    root: Path,
+    revision_secret: bytes | None = None,
+    *,
+    extra_forbidden_dirs: set[str] | None = None,
+    extra_forbidden_files: set[str] | None = None,
+) -> APIRouter:
     router = APIRouter()
     secret = revision_secret or os.urandom(32)
+    f_dirs = {d.casefold() for d in (extra_forbidden_dirs or ())}
+    f_files = {f.casefold() for f in (extra_forbidden_files or ())}
+
+    def ref_path(ref: str, *, writing: bool = False) -> Path:
+        return _safe_ref(
+            root,
+            ref,
+            writing=writing,
+            forbidden_dirs=f_dirs,
+            forbidden_files=f_files,
+        )
 
     def discover(directory: str, extensions: set[str]) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
@@ -605,6 +646,9 @@ def create_suite_router(root: Path, revision_secret: bytes | None = None) -> API
         try:
             for path in paths[:200]:
                 ref = path.relative_to(root).as_posix()
+                parts = [p.casefold() for p in path.relative_to(root).parts]
+                if f_dirs.intersection(parts) or (parts and parts[-1] in f_files):
+                    continue
                 try:
                     _, data, digest = _read(root, ref, secret)
                     items.append(
@@ -630,6 +674,7 @@ def create_suite_router(root: Path, revision_secret: bytes | None = None) -> API
 
     @router.get("/api/suites/detail")
     def detail(suite_path: str) -> dict[str, Any]:
+        ref_path(suite_path, writing=False)
         _, data, digest = _read(root, suite_path, secret)
         return {
             "suite_path": suite_path,
@@ -642,9 +687,9 @@ def create_suite_router(root: Path, revision_secret: bytes | None = None) -> API
 
     @router.post("/api/suites")
     def create(payload: SuiteCreate) -> dict[str, Any]:
-        path = _safe_ref(root, payload.suite_path, writing=True)
+        path = ref_path(payload.suite_path, writing=True)
         path.parent.mkdir(parents=True, exist_ok=True)
-        _safe_ref(root, payload.suite_path, writing=True)
+        ref_path(payload.suite_path, writing=True)
         with _lock(path):
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -664,7 +709,7 @@ def create_suite_router(root: Path, revision_secret: bytes | None = None) -> API
             except Exception:
                 path.unlink(missing_ok=True)
                 raise
-            _safe_ref(root, payload.suite_path, writing=True)
+            ref_path(payload.suite_path, writing=True)
         return {
             "suite_path": payload.suite_path,
             "suite_hash": _revision(path.read_bytes(), secret),
@@ -673,7 +718,7 @@ def create_suite_router(root: Path, revision_secret: bytes | None = None) -> API
 
     @router.put("/api/suites/tests")
     def edit(payload: SuiteWrite) -> dict[str, Any]:
-        path = _safe_ref(root, payload.suite_path, writing=True)
+        path = ref_path(payload.suite_path, writing=True)
         with _lock(path):
             path, data, digest = _read(root, payload.suite_path, secret)
             if digest != payload.expected_suite_hash:
@@ -810,7 +855,7 @@ def create_suite_router(root: Path, revision_secret: bytes | None = None) -> API
             temp = path.with_name(f".{path.name}.{os.urandom(8).hex()}.tmp")
             try:
                 temp.write_bytes(encoded)
-                _safe_ref(root, payload.suite_path, writing=True)
+                ref_path(payload.suite_path, writing=True)
                 if not path.is_file() or _revision(path.read_bytes(), secret) != digest:
                     raise HTTPException(409, detail={"code": "stale_suite_revision"})
                 os.replace(temp, path)

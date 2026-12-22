@@ -19,7 +19,10 @@ from apiscope.definitions.collection import validate_safe_path
 
 MAX_OPENAPI_FILE_BYTES: int = 10_485_760  # 10 MB
 MAX_REF_DEPTH: int = 25
+MAX_REF_EXPANDED_NODES: int = 50_000
 MAX_GENERATED_TESTS: int = 2000
+MAX_SPEC_YAML_NODES: int = 40_000
+MAX_SPEC_YAML_DEPTH: int = 50
 
 _VALID_HTTP_METHODS: frozenset[str] = frozenset(
     {"get", "post", "put", "patch", "delete", "head", "options"}
@@ -104,6 +107,7 @@ def _resolve_refs(
     root: dict[str, Any],
     visited: set[str] | None = None,
     depth: int = 0,
+    budget: list[int] | None = None,
 ) -> Any:
     """Recursively resolve internal JSON Pointer references in a schema node.
 
@@ -112,6 +116,7 @@ def _resolve_refs(
         root: Root OpenAPI dictionary for reference lookup.
         visited: Set of JSON pointer paths currently in the active recursion chain.
         depth: Current recursion depth.
+        budget: Mutable node-expansion counter enforcing aggregate work ceiling.
 
     Returns:
         A deep-resolved copy of the node with internal references expanded.
@@ -120,6 +125,13 @@ def _resolve_refs(
         DefinitionError: If depth exceeds MAX_REF_DEPTH, a cyclic reference is
             detected, or an unresolvable reference is encountered.
     """
+    if budget is None:
+        budget = [0]
+    budget[0] += 1
+    if budget[0] > MAX_REF_EXPANDED_NODES:
+        raise DefinitionError(
+            "OpenAPI specification reference expansion exceeds complexity bounds"
+        )
     if depth > MAX_REF_DEPTH:
         raise DefinitionError(
             "Circular or excessively deep $ref detected in OpenAPI specification"
@@ -140,23 +152,31 @@ def _resolve_refs(
 
             target = _lookup_json_pointer(root, ref)
             new_visited = current_visited | {ref}
-            resolved_target = _resolve_refs(target, root, new_visited, depth=depth + 1)
+            resolved_target = _resolve_refs(
+                target, root, new_visited, depth=depth + 1, budget=budget
+            )
 
             if isinstance(resolved_target, dict):
                 # Copy target and merge sibling properties defined on node
                 result = dict(resolved_target)
                 for k, v in node.items():
                     if k != "$ref":
-                        result[k] = _resolve_refs(v, root, new_visited, depth=depth + 1)
+                        result[k] = _resolve_refs(
+                            v, root, new_visited, depth=depth + 1, budget=budget
+                        )
                 return result
             return resolved_target
 
         return {
-            k: _resolve_refs(v, root, visited, depth=depth) for k, v in node.items()
+            k: _resolve_refs(v, root, visited, depth=depth, budget=budget)
+            for k, v in node.items()
         }
 
     if isinstance(node, list):
-        return [_resolve_refs(item, root, visited, depth=depth) for item in node]
+        return [
+            _resolve_refs(item, root, visited, depth=depth, budget=budget)
+            for item in node
+        ]
 
     return node
 
@@ -319,8 +339,9 @@ def parse_openapi_spec(data: Any) -> OpenAPISpec:
     if not isinstance(raw_security_schemes, dict):
         raw_security_schemes = {}
 
+    ref_budget = [0]
     resolved_security_schemes = {
-        name: _resolve_refs(scheme, data)
+        name: _resolve_refs(scheme, data, budget=ref_budget)
         for name, scheme in raw_security_schemes.items()
     }
 
@@ -338,7 +359,7 @@ def parse_openapi_spec(data: Any) -> OpenAPISpec:
         path_level_params: list[ParameterSpec] = []
         if isinstance(raw_path_params, list):
             for p in raw_path_params:
-                resolved_p = _resolve_refs(p, data)
+                resolved_p = _resolve_refs(p, data, budget=ref_budget)
                 if isinstance(resolved_p, dict) and "name" in resolved_p:
                     path_level_params.append(
                         ParameterSpec(
@@ -399,7 +420,7 @@ def parse_openapi_spec(data: Any) -> OpenAPISpec:
             raw_op_params = operation.get("parameters", [])
             if isinstance(raw_op_params, list):
                 for p in raw_op_params:
-                    resolved_p = _resolve_refs(p, data)
+                    resolved_p = _resolve_refs(p, data, budget=ref_budget)
                     if isinstance(resolved_p, dict) and "name" in resolved_p:
                         spec_p = ParameterSpec(
                             name=str(resolved_p["name"]),
@@ -416,7 +437,7 @@ def parse_openapi_spec(data: Any) -> OpenAPISpec:
             request_body_required = False
             request_body_schema: dict[str, Any] | None = None
             if raw_req_body is not None:
-                resolved_req_body = _resolve_refs(raw_req_body, data)
+                resolved_req_body = _resolve_refs(raw_req_body, data, budget=ref_budget)
                 if isinstance(resolved_req_body, dict):
                     request_body_required = bool(
                         resolved_req_body.get("required", False)
@@ -451,7 +472,7 @@ def parse_openapi_spec(data: Any) -> OpenAPISpec:
                     str(success_status), raw_responses.get("default")
                 )
                 if target_resp is not None:
-                    resolved_resp = _resolve_refs(target_resp, data)
+                    resolved_resp = _resolve_refs(target_resp, data, budget=ref_budget)
                     if isinstance(resolved_resp, dict):
                         content = resolved_resp.get("content", {})
                         if isinstance(content, dict) and "application/json" in content:
@@ -554,7 +575,35 @@ def load_openapi_spec(
         ) from err
 
     try:
+        root_node = yaml.compose(content, Loader=yaml.SafeLoader)
+        stack: list[tuple[Any, int, frozenset[int]]] = [(root_node, 0, frozenset())]
+        node_count = 0
+        while stack:
+            node, depth, ancestors = stack.pop()
+            if node is None:
+                continue
+            node_count += 1
+            if (
+                node_count > MAX_SPEC_YAML_NODES
+                or depth > MAX_SPEC_YAML_DEPTH
+                or id(node) in ancestors
+            ):
+                raise DefinitionError(
+                    "OpenAPI YAML structure exceeds complexity bounds"
+                )
+            next_ancestors = ancestors | {id(node)}
+            children = getattr(node, "value", ())
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, tuple):
+                        stack.extend(
+                            (part, depth + 1, next_ancestors) for part in child
+                        )
+                    else:
+                        stack.append((child, depth + 1, next_ancestors))
         data = yaml.safe_load(content)
+    except DefinitionError:
+        raise
     except Exception as err:
         raise DefinitionError(
             f"Malformed YAML/JSON in OpenAPI specification '{file_path}': {err}"

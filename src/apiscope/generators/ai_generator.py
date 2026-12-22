@@ -5,6 +5,7 @@ Covers: FR-50, FR-51, FR-52, FR-53, FR-54, NFR-02, NFR-03, NFR-06.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from collections.abc import Sequence
@@ -53,6 +54,9 @@ class LLMConfig:
     base_url: str = ""
     timeout_sec: float = DEFAULT_LLM_TIMEOUT_SEC
     temperature: float = 0.0
+    reserve_primary_budget: bool = dataclasses.field(
+        default=True, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Set default model and base_url if not explicitly provided."""
@@ -206,6 +210,7 @@ class LiveHttpLLMProvider(LLMProviderProtocol):
         self._custom_client = client
         self._transport = transport
         self._owned_client: httpx.Client | None = None
+        self.last_total_tokens: int | None = None
 
     def _get_client(self) -> httpx.Client:
         if self._custom_client is not None:
@@ -266,17 +271,28 @@ class LiveHttpLLMProvider(LLMProviderProtocol):
                 f"Unsupported LLM provider: '{self.config.provider}'"
             )
 
+        self.last_total_tokens = None
         primary_reservation = None
         observer = None
         try:
-            # The optional advisor consults this process-local observer at the
-            # provider boundary, so all existing Gemini generation paths count.
+            # Non-cloud primary callers use this process-local observer at the
+            # provider boundary. Cloud callers perform explicit non-primary admission
+            # first and disable reserve_primary_budget to avoid double-counting or
+            # bypassing AdvisorBudget admission.
             observer = getattr(self, "usage_observer", None)
-            if observer is None and self.config.provider == "gemini":
+            if (
+                observer is None
+                and self.config.provider == "gemini"
+                and self.config.reserve_primary_budget
+            ):
                 from apiscope.core.advisor_budget import shared_budget
 
                 observer = shared_budget()
-            if observer is not None and self.config.provider == "gemini":
+            if (
+                observer is not None
+                and self.config.provider == "gemini"
+                and self.config.reserve_primary_budget
+            ):
                 primary_reservation = observer.reserve(
                     max(
                         1,
@@ -315,13 +331,14 @@ class LiveHttpLLMProvider(LLMProviderProtocol):
                 total_tokens = (
                     usage.get("totalTokenCount") if isinstance(usage, dict) else None
                 )
+                valid_tokens = (
+                    total_tokens
+                    if type(total_tokens) is int and 0 <= total_tokens <= 10_000_000
+                    else None
+                )
+                self.last_total_tokens = valid_tokens
                 if observer is not None and primary_reservation is not None:
-                    observer.settle(
-                        primary_reservation,
-                        total_tokens
-                        if type(total_tokens) is int and 0 <= total_tokens <= 10_000_000
-                        else None,
-                    )
+                    observer.settle(primary_reservation, valid_tokens)
                 candidates = resp_json.get("candidates", [])
                 if not candidates or "content" not in candidates[0]:
                     raise NetworkExecutionError(

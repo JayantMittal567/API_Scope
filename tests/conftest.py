@@ -10,12 +10,43 @@ from urllib.parse import urlencode
 import pytest
 from fastapi.testclient import TestClient
 
+from apiscope.core import advisor_budget
 from apiscope.data.connection import create_connection
 from apiscope.web.auth import token_hash
 from apiscope.web.security import generate_session_csrf_token
 
 TEST_DASHBOARD_PASSWORD = "test-dashboard-password-for-suite"
 TEST_CSRF_SECRET = "test-csrf-secret-for-pytest-suite-32chars"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_shared_advisor_budget(
+    request: pytest.FixtureRequest,
+) -> Generator[None, None, None]:
+    """Keep AI/advisor suite accounting within the test that created it.
+
+    Production intentionally shares one process-wide budget. These tests exercise
+    that behavior within each test, while preventing previous tests' reservations
+    from affecting a later test in the same pytest process.
+    """
+    isolated_files = {
+        "test_ai_generator.py",
+        "test_test_planning.py",
+        "test_planning_approval.py",
+        "test_a7_deep_advisor.py",
+    }
+    if request.node.path.name not in isolated_files:
+        yield
+        return
+
+    with advisor_budget._shared_lock:
+        previous = advisor_budget._shared
+        advisor_budget._shared = None
+    try:
+        yield
+    finally:
+        with advisor_budget._shared_lock:
+            advisor_budget._shared = previous
 
 
 @pytest.fixture(autouse=True)

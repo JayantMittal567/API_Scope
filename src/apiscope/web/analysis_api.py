@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -61,18 +62,31 @@ class DeepAnalyzeRequest(BaseModel):
 
 
 def create_analysis_router(
-    config: Any, advisor_config: AdvisorConfig | None = None
+    config: Any,
+    advisor_config: AdvisorConfig | None = None,
+    *,
+    api_prefix: str = "/api",
+    resolve_context: Callable[[Request], tuple[Path, Path]] | None = None,
+    on_post: Callable[[Request], None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
-    root = Path(config.base_dir).resolve()
+    base_prefix = api_prefix.rstrip("/")
 
-    def manager() -> DatabaseManager:
-        return DatabaseManager(config.db_path, read_only=True)
+    def targets(request: Request) -> tuple[Path, Path]:
+        if resolve_context is not None:
+            root_path, db_path = resolve_context(request)
+            return root_path.resolve(), Path(db_path)
+        return Path(config.base_dir).resolve(), Path(config.db_path)
 
-    @router.get("/api/runs")
-    def list_runs(response: Response, limit: int = Query(default=50, ge=1, le=100)):
+    @router.get(f"{base_prefix}/runs")
+    def list_runs(
+        request: Request,
+        response: Response,
+        limit: int = Query(default=50, ge=1, le=100),
+    ):
+        _, db_path = targets(request)
         try:
-            db = manager()
+            db = DatabaseManager(db_path, read_only=True)
             try:
                 rows = RunRepository(db, initialize=False).list_runs(limit=limit + 1)
             finally:
@@ -89,15 +103,17 @@ def create_analysis_router(
             "truncated": truncated,
         }
 
-    @router.get("/api/runs/compare")
+    @router.get(f"{base_prefix}/runs/compare")
     def compare_runs(
+        request: Request,
         response: Response,
         baseline_run_id: str = Query(min_length=1, max_length=128),
         current_run_id: str = Query(min_length=1, max_length=128),
     ):
         if baseline_run_id == current_run_id:
             raise HTTPException(422, detail={"code": "same_run_selected"})
-        db = manager()
+        _, db_path = targets(request)
+        db = DatabaseManager(db_path, read_only=True)
         try:
             repo = RunRepository(db, initialize=False)
             baseline, current = (
@@ -131,14 +147,16 @@ def create_analysis_router(
         response.headers["Cache-Control"] = "no-store"
         return {"baseline": _summary(baseline), "current": _summary(current), **result}
 
-    @router.get("/api/coverage")
+    @router.get(f"{base_prefix}/coverage")
     def coverage(
+        request: Request,
         response: Response,
         run_id: str = Query(min_length=1, max_length=128),
         spec_path: str | None = Query(default=None, max_length=240),
         module: str | None = Query(default=None, max_length=200),
     ):
-        db = manager()
+        root, db_path = targets(request)
+        db = DatabaseManager(db_path, read_only=True)
         try:
             runs = RunRepository(db, initialize=False)
             run = runs.get_run(run_id, max_cases=10_000, include_assertions=False)
@@ -177,15 +195,17 @@ def create_analysis_router(
         return result
 
     def context(
+        request: Request,
         run_id: str,
         baseline_run_id: str | None,
         spec_path: str | None,
         module: str | None,
         mutation_report_id: str | None,
     ):
+        root, db_path = targets(request)
         try:
             return load_analysis_context(
-                config.db_path,
+                db_path,
                 root,
                 run_id,
                 baseline_run_id=baseline_run_id,
@@ -211,8 +231,9 @@ def create_analysis_router(
         except Exception:
             raise HTTPException(503, detail={"code": "history_unavailable"}) from None
 
-    @router.get("/api/assistant/questions")
-    def assistant_questions(response: Response):
+    @router.get(f"{base_prefix}/assistant/questions")
+    def assistant_questions(request: Request, response: Response):
+        targets(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return {
@@ -227,8 +248,9 @@ def create_analysis_router(
             ]
         }
 
-    @router.get("/api/assistant/answer")
+    @router.get(f"{base_prefix}/assistant/answer")
     def assistant_answer(
+        request: Request,
         response: Response,
         run_id: str = Query(min_length=1, max_length=128),
         question_id: str = Query(min_length=1, max_length=64),
@@ -261,7 +283,7 @@ def create_analysis_router(
                 }
             )
             ctx = context(
-                run_id, baseline_run_id, spec_path, module, mutation_report_id
+                request, run_id, baseline_run_id, spec_path, module, mutation_report_id
             )
             result = answer(ctx, question_id, policy)
         except ValueError as exc:
@@ -278,8 +300,13 @@ def create_analysis_router(
         )
         return result
 
-    @router.post("/api/assistant/deep-analyze")
-    async def deep_analysis(payload: DeepAnalyzeRequest, response: Response):
+    @router.post(f"{base_prefix}/assistant/deep-analyze")
+    async def deep_analysis(
+        request: Request, payload: DeepAnalyzeRequest, response: Response
+    ):
+        targets(request)
+        if on_post is not None:
+            on_post(request)
         if payload.question_id not in dict(QUESTIONS):
             raise HTTPException(422, detail={"code": "invalid_question"})
         if (
@@ -305,6 +332,7 @@ def create_analysis_router(
 
         def analyze_request():
             ctx = context(
+                request,
                 payload.run_id,
                 payload.baseline_run_id,
                 payload.spec_path,
@@ -322,8 +350,9 @@ def create_analysis_router(
         )
         return {"deterministic_answer": deterministic, "deep_analysis": advisory}
 
-    @router.get("/api/quality-gate")
+    @router.get(f"{base_prefix}/quality-gate")
     def quality_gate(
+        request: Request,
         response: Response,
         run_id: str = Query(min_length=1, max_length=128),
         baseline_run_id: str | None = Query(default=None, max_length=128),
@@ -349,7 +378,7 @@ def create_analysis_router(
                 }
             )
             ctx = context(
-                run_id, baseline_run_id, spec_path, module, mutation_report_id
+                request, run_id, baseline_run_id, spec_path, module, mutation_report_id
             )
             result = evaluate_quality_gate(
                 ctx.run,
@@ -367,8 +396,9 @@ def create_analysis_router(
         )
         return result
 
-    @router.get("/api/analysis/export")
+    @router.get(f"{base_prefix}/analysis/export")
     def analysis_export(
+        request: Request,
         response: Response,
         run_id: str = Query(min_length=1, max_length=128),
         format: str = Query(default="json", max_length=16),
@@ -398,7 +428,9 @@ def create_analysis_router(
             )
         except ValueError as exc:
             raise HTTPException(422, detail={"code": str(exc)}) from None
-        ctx = context(run_id, baseline_run_id, spec_path, module, mutation_report_id)
+        ctx = context(
+            request, run_id, baseline_run_id, spec_path, module, mutation_report_id
+        )
         try:
             document = analysis_document(ctx, policy)
             content = (

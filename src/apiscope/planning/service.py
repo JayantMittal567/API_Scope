@@ -51,13 +51,14 @@ class TestPlanningService:
         self,
         spec_path: str | Path | None = None,
         contract_path: str | Path | None = None,
-        intelligence_path: str | Path | None = None,
+        intelligence_path: str | Path | ProjectIntelligenceReport | None = None,
         repo_path: str | Path | None = None,
         enable_ai: bool = False,
         provider_type: str = "gemini",
         api_key: str | None = None,
         model_name: str | None = None,
         budget: AIBudgetConfig | None = None,
+        llm_config: LLMConfig | None = None,
     ) -> TestPlan:
         """Generate comprehensive TestPlan from contract and intelligence.
 
@@ -123,7 +124,9 @@ class TestPlanningService:
 
         # Step 2: Load Project Intelligence if available
         intel_report: ProjectIntelligenceReport | None = None
-        if intelligence_path is not None:
+        if isinstance(intelligence_path, ProjectIntelligenceReport):
+            intel_report = intelligence_path
+        elif intelligence_path is not None:
             i_p = Path(intelligence_path)
             if not i_p.exists():
                 raise DefinitionError(
@@ -144,20 +147,22 @@ class TestPlanningService:
         # Step 4: Optional Gemini AI Planning
         ai_usage = AIUsageRecord()
         if enable_ai:
-            if api_key is not None and not api_key.strip():
-                llm_config = LLMConfig(
+            if llm_config is not None:
+                resolved_llm_config = llm_config
+            elif api_key is not None and not api_key.strip():
+                resolved_llm_config = LLMConfig(
                     provider=provider_type or "gemini",
                     api_key="",
                     model=model_name or "",
                 )
             else:
-                llm_config = LLMConfig.from_env(
+                resolved_llm_config = LLMConfig.from_env(
                     provider=provider_type,
                     api_key=api_key,
                     model=model_name,
                 )
             ai_planner = GeminiTestPlanner(
-                config=llm_config,
+                config=resolved_llm_config,
                 budget=budget,
                 cache=self.cache,
             )
@@ -186,12 +191,17 @@ class TestPlanningService:
 
         plan_id = f"plan_{uuid4().hex}"
 
+        intel_ref = (
+            ""
+            if isinstance(intelligence_path, ProjectIntelligenceReport)
+            else str(intelligence_path or "")
+        )
         return TestPlan(
             plan_id=plan_id,
             title=contract.title,
             version=contract.version,
             contract_ref=str(spec_path or contract_path or ""),
-            intelligence_ref=str(intelligence_path or ""),
+            intelligence_ref=intel_ref,
             summary=summary,
             scenarios=scenarios,
             missing_prerequisites=missing_prereqs,

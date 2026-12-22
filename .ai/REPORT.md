@@ -1,3 +1,59 @@
+# 2026-12-22 — B3 final audit corrections (B3-A01, B3-A02)
+- B3-A01: added atomic validated nftables input/forward guards scoped to `apiscope0`, exact DNS exceptions, host/private/metadata/WireServer blocks, established-flow handling, systemd boot ordering, and verification/rollback guidance; pinned transport rejects WireServer literals and DNS answers.
+- B3-A02: staging now requires PowerShell 7+, gives a PowerShell 5.1 error, uses `pwsh.exe`, cleans temporary key/cert/config/stage files and child processes, and restores `APISCOPE_AGENT_CONFIG`.
+- Verification: focused transport/discovery **23 passed**; full backend **1406 passed, 2 Windows skips**; full agent **38 passed**; Ruff, formatting (291 files), compileall, diff check, staging cleanup and isolated bridge input packet checks passed.
+- Fresh cumulative review archive and SHA-256 are recorded in the completion response; live VM forwarding/Azure packet checks remain a deployment gate and public execution remains disabled.
+# 2026-12-22 — Phase 4B B3 final directed completion (C1–C6)
+- Fixed discovery cookie leakage, aggregate deadline checks during stream/validation, and bounded public DNS lookup; added exact HTTPS trusted frontend origin with session CSRF and production validation; published the backend only on host loopback.
+- Rebuilt the Windows x64 runner with PyInstaller 6.15.0; verified help/version/status/target authorization and synthetic trusted-CA HTTPS pairing plus idle start/claim/stop lifecycle. Artifact: 21,472,013 bytes, SHA-256 `08bb9a5d163d4a54c5ae8bc9f6d9dfe6f944fe13bb6e78bad5955260f27de97e`.
+- Final backend suite: **1404 passed, 2 skipped in 154.92s**; agent suite: **38 passed in 2.51s**. Ruff lint/format, compileall and diff checks passed.
+- Production Docker image built and smoke-tested: non-root UID 10001, healthy probe, single app worker, loopback-only port, cloud mode and persistent data across recreation. Synthetic backup/isolated restore verified user/project isolation, spec/profile/suite/history, SQLite integrity and active runner persistence.
+- Final ZIP: `E:\APIScope\ApiScope-Phase-4B-B3-Final-Corrected-20261222-172500.zip` (integrity, all 23 manifest entries, included-file parity passed). Azure nftables egress installation/security checks and deployment remain pending by instruction; public execution remains disabled.
+# 2026-12-22 — Phase 4B B2.2 Final Audit & Directed Corrections (B22-F01–F04)
+- Completed independent acceptance audit and resolved B22-F01 through B22-F04 across `src/apiscope/web/cloud_public.py`, `src/apiscope/web/cloud_runner.py`, `src/apiscope/web/cloud.py`, `src/apiscope/data/repositories.py`, `src/apiscope/generators/ai_generator.py`, `src/apiscope/planning/service.py`, and `src/apiscope/planning/ai_planner.py`.
+- Redirects are disabled (`follow_redirects=False`) and cookies are stripped/blocked at both `_PublicRequestExecutor` and `_PublicPolicyTransport` boundaries in public mode; public lease expiry/cancellation/result-evidence invariants are enforced atomically; `{{base_url}}` and compiled empty GET bodies execute safely; cloud AI accounting charges once via startup-frozen `LLMConfig` and isolated caches.
+- Consolidated 9-file B2.2 gate (with directed F01–F04 regressions) plus shared AI/planning unit tests, scoped Ruff lint/format, `compileall`, and CRLF-aware `git diff --check` verified after final edits. Public cloud execution remains disabled by default; cumulative B2.2 review archive created outside the repository with verified SHA-256 and worktree parity.
+
+# 2026-12-22 — B2.2 implementation completion
+- Retained and integrated AGY public execution schema/repository/worker/authorization components with Codex C1/C2 changes; added exact-origin admin binding/revocation and worker lifecycle wiring.
+- Public mode defaults off; public requests are read-only, credential-free, single-origin and IP-pinned at connect time. Public/local claims are isolated; cancellation, restart uncertainty and atomic evidence persistence are implemented.
+- Consolidated focused cloud/B1/B2/analysis/public gate: **125 passed**; scoped Ruff, format, compileall and diff checks passed.
+- Final cumulative review archive: `E:\APIScope\ApiScope-Phase-4B-B2.2-Review-20261222-140018.zip`; includes all changed/new files, cumulative diff and SHA-256 manifest, with integrity and worktree parity verified. No commit or push.
+# 2026-12-22 — B2.2 recovery continuation (partial)
+- Added project case-definition and mutation-target list APIs, plus explicit AI opt-in fields for project suite generation and plan creation.
+- AI configuration is captured at cloud app startup; deterministic fallback/status is returned, generated tests remain proposed, and suite generation uses the shared AdvisorBudget reservation.
+- Consolidated existing cloud/B1/B2 focused gate: **108 passed**; scoped Ruff, format, compileall and diff checks passed.
+- B2.2 remains incomplete: AI work still runs under workspace locks, AI-specific mocked/isolation/accounting tests and per-user/project quotas are missing, and public execution remains safely disabled pending IP-pinned connection-time transport.
+- No final B2.2 archive or acceptance claim; branch/HEAD preserved and changes remain uncommitted.
+# 2026-12-22 — Phase 4B Final B1/B2 Audit Corrections (B-01–B-04)
+- Fixed B-01 (`cloud_runner.py`), B-02 (`definitions/environment.py`, `cloud.py`, `cloud_runner.py`, `apiscope_agent/secrets.py`), B-03 (`cloud_runner.py`, `apiscope_agent/snapshot.py`, `executor.py`, `sanitizer.py`), and B-04 (`apiscope_agent/executor.py`) on `feat/v1-projects-local-runner` (`397fceedf13c34b1cb40bff2d38ae89830bbd9a8`).
+- Added directed B-01–B-04 regressions in `tests/integration/test_cloud_runner_b2.py`, `ApiScope-agent/tests/test_secrets.py`, `ApiScope-agent/tests/test_snapshots.py`, and `ApiScope-agent/tests/test_runner_lifecycle.py`.
+- Verification after final code edits: server gate (**107 passed in 43.09s**), runner gate (**38 passed in 1.98s**), scoped `ruff check` & `ruff format --check` (**28** files), `compileall`, and CRLF-aware `git diff --check` passed (full repo suite deferred to B3).
+- Updated `.ai/HANDOFF.md` and `.ai/REPORT.md`, and produced one final cumulative review ZIP outside the repository.
+
+# 2026-12-22 — Phase 4B Directed B2 Server & Runner Corrections (F01–F05)
+- Fixed F01–F05 across `src/apiscope/data/repositories.py`, `src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`, `ApiScope-agent/src/apiscope_agent/runner.py`, `ApiScope-agent/tests/test_runner_lifecycle.py`, and `tests/integration/test_cloud_runner_b2.py`.
+- Added directed regressions for F01 revocation races (`claim`/`heartbeat`/`progress`/`result`), F02 nested sensitive evidence & progress, F03 pre-expired/malformed/mid-suite/renewed runner lease deadlines, F04 Manual Lab omitted defaults, F05 empty completion rejection, plus actual `create_web_app` + `ApiScope-agent` E2E execution of all 4 job types.
+- Post-edit verification: server gate passed, runner gate (`ApiScope-agent/tests`) passed, scoped Ruff/format/compileall/diff checks passed (full repo suite deferred to B3).
+- Updated `.ai/PHASE_4B_API_CONTRACT.md`, `.ai/HANDOFF.md`, `.ai/REPORT.md`, and produced cumulative B2 server + runner review ZIP outside repo.
+
+# 2026-12-22 — Phase 4B B2.1 Runner Server Implementation Complete
+- Completed S1–S5 across `src/apiscope/data/repositories.py`, `src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`, `src/apiscope/web/analysis_api.py`, and `tests/integration/test_cloud_runner_b2.py` on `feat/v1-projects-local-runner` (`397fceedf13c34b1cb40bff2d38ae89830bbd9a8`), leaving `ApiScope-agent/` untouched.
+- Implemented project-owned job enqueue/list/detail/cancel (`suite_run`, server-compiled `contextual_suite`, `manual_lab`, `mutation_campaign`), immutable SHA-256 snapshots, `ExecutionSafetyPolicy` + `target_mode="local"` gating, bearer + `X-ApiScope-Contract: 1.0` runner `claim`/`heartbeat`/`progress`/`result`, global/user/project/runner capacity bounds, bounded/sanitized result ingestion, single-transaction SQLite persistence + idempotent receipts, revocation/expiry/startup reconciliation without requeue, and project-scoped A5–A7 + mutation report routes.
+- Consolidated focused gate (7 test modules): **102 passed**; scoped `ruff check`, `ruff format --check`, `compileall`, and CRLF-aware `git diff --check` passed (full suite deferred to B3).
+- Updated `.ai/PHASE_4B_API_CONTRACT.md`, `.ai/HANDOFF.md`, `.ai/REPORT.md`, and generated timestamped review ZIP outside repo; all changes remain unstaged.
+
+# 2026-12-22 — Phase 4B B1 Final Targeted Corrections (R01–R04)
+- R01–R04 fixed: `create_web_app()` honors `APISCOPE_MODE=cloud` without `app_config` and fails closed on invalid/loopback config; `custom_positive` preserves `first_expected_status` while unsupported invariant types emit explicit limitations; `parse_openapi_spec` shares one aggregate `$ref` expansion budget; malformed `Origin`/`target_origin` URLs return sanitized `403`/`422`.
+- Focused affected B1 gate (12 files): **162 passed**; scoped Ruff check/format and CRLF-aware diff check passed (full suite deferred to B3).
+- Final cumulative B1 archive path and SHA-256 recorded in the completion response; changes remain unstaged on `feat/v1-projects-local-runner`.
+
+# 2026-12-22 — Phase 4B B1 Audit & Repair Batch
+- Fixed B1-F01–F07 and workspace/resource bounds across `web/cloud.py`, `web/suite_workspace.py`, `generators/openapi_importer.py`, `generators/project_profile.py`, `intelligence/models.py`, `planning/service.py`, `planning/deterministic_planner.py`, and `tests/integration/test_cloud_foundation.py`.
+- Enforced single-arg logout CSRF + strict Origin checks across all mutating endpoints (including `POST /plans`), project-bound HMAC suite revisions, immutable spec/profile plan creation binding, atomic non-destructive `suites/generate` conflict checks, sanitized validation errors with `no-store`/`nosniff` and body caps, and explicit `ProjectProfile -> ProjectIntelligenceReport` planning with context scenarios and limitations.
+- Consolidated affected test gate: **158 passed** (cloud foundation, auth, CSRF, suite workspace, planning approvals/service, OpenAPI importer, project profile/intelligence, repositories); scoped Ruff/format, compileall, and CRLF-aware diff checks passed (full suite reserved for B3).
+- Verified cumulative review archive path, inventory, parity, and SHA-256 are recorded in the completion response; changes remain unstaged on `feat/v1-projects-local-runner`.
+
 # 2026-12-21 — A7 Final AGY Repair Batch
 - Completed remaining A7/AGY repairs across `core/advisor_budget.py`, `generators/ai_generator.py`, `analysis/deep_advisor.py`, `analysis/assistant_service.py`, and `tests/unit/test_a7_deep_advisor.py`: rolling-window folding with single-fold guard on expired unsettled entries, independent per-reservation cancellation, frozen startup budget enforcement, `QuotaFailure` violation/mixed-tool-part rejection, finite non-shortening `Retry-After`/`RetryInfo` cooldowns with single half-open recovery probe and concurrency-safe cooldown preservation, full 8-question bounded evidence (`criterion_id`) & `E0` navigation, strict usage & dispatch accounting, DEL/surrogate/scheme output filtering, local-context cache isolation, exception-safe slot/`_inflight`/probe cleanup with fallback on post-provider errors, and A6 `next_actions` completeness/gate confidence checks aligned to `coverage_status="assessed"|"partial"`.
 - Verification after final edits: `test_a7_deep_advisor.py` + `test_analysis_api.py` (**24 passed**); scoped Ruff check and format check passed (prior 7-file gate before residual 4-fix batch: 90 passed; earlier full suite before directed corrections: 1,326 passed, 1 skipped).
@@ -386,3 +442,27 @@
 - Documented A6 route schemas, selectors, policy semantics, limitations and CLI behavior in `.ai/PHASE_4A_API_CONTRACT.md`.
 - Focused A6/A5 regression gate: 83 passed. Final full suite: 1,315 passed, 1 skipped in 199.95s; Ruff check, 249-file format check, compileall, and CRLF-aware diff check passed.
 - Corrected cumulative review ZIP, per-file hash inventory, ZIP integrity and worktree byte parity are recorded in the completion response; branch/HEAD retained and no stage, commit, push, reset, stash or clean operation was performed.
+# 2026-12-22 — Phase 4B B1 Final Completion Scope
+- Added deterministic project-owned suite generation and planning, loading the owned OpenAPI spec and project profile through existing generator/planning services with AI disabled.
+- Persisted plan approvals and revocations in a project-local SQLite repository; preserved plan/spec fingerprints, session actor provenance and stale-plan rejection.
+- Regression coverage includes project and plan isolation, context/spec inputs, generated suites/plans, approval/revocation, changed-fingerprint rejection, unavailable execution route and local auth/planning regressions.
+- Directed focused batch: **75 passed**; scoped Ruff/format and CRLF-aware diff passed. Full suite intentionally not run.
+- Project run analysis/comparison/coverage/mutation/quality/assistant/export is intentionally deferred to B2 with project-owned execution persistence; no B2 implementation or live execution was added.
+# 2026-12-22 — B2.1 Runner Server (partial)
+- Added project-owned expiring hashed pairing codes, atomic single-use redemption, hashed runner credentials, listing and revocation; contract version is checked at pair time.
+- Left `ApiScope-agent/` untouched. Public target execution remains unavailable.
+- Focused cloud regression file: **15 passed**; scoped checks and protocol-wide affected gate remain to be run.
+- B2.1 is incomplete: claim/heartbeat/progress/result, same-history.sqlite atomic job/run/report persistence, job lifecycle routes, limits and restart/revocation reconciliation are outstanding.
+- Observed baseline HEAD differed from requested accepted B1 HEAD; preserved the current branch and worktree without reset.
+# 2026-12-22 — B2.1 Runner Server (partial)
+- Added project-owned expiring hashed pairing codes, atomic single-use redemption, hashed runner credentials, listing and revocation; contract version is checked at pair time.
+- Left `ApiScope-agent/` untouched. Public target execution remains unavailable.
+- Focused cloud regression file: **15 passed**; scoped checks and protocol-wide affected gate remain to be run.
+- B2.1 is incomplete: claim/heartbeat/progress/result, same-history.sqlite atomic job/run/report persistence, job lifecycle routes, limits and restart/revocation reconciliation are outstanding.
+- Observed baseline HEAD differed from requested accepted B1 HEAD; preserved the current branch and worktree without reset.
+# 2026-12-22 — Phase 4B B3 directed completion (C1–C6)
+- Fixed discovery cookie carryover at transport dispatch, enforced aggregate deadlines during stream/validation and bounded public DNS resolution; added cookie, slow-stream, exhausted-deadline and DNS tests. Added exact HTTPS trusted frontend origin with session CSRF, production startup validation, secure cookie/session settings, and loopback proxy binding.
+- Fresh Windows x64 runner built with PyInstaller 6.15.0; help/version/status/target authorization and synthetic trusted-CA HTTPS pairing plus idle start/claim/stop lifecycle passed. SHA-256 `08bb9a5d163d4a54c5ae8bc9f6d9dfe6f944fe13bb6e78bad5955260f27de97e`.
+- Built and smoke-tested production Docker image: cloud config, non-root UID 10001, healthy probe, single Uvicorn process, 127.0.0.1-only port and persistent volume across recreation. Public execution remained disabled.
+- Added nftables Docker-forwarding egress guard, backup and isolated restore scripts. Synthetic backup/restore verified multiple users/projects, spec/profile/suite, SQLite integrity, tenant isolation and active runner persistence. Full backend **1404 passed, 2 skipped**; agent **38 passed**; Ruff/format/compileall/diff checks passed.
+- Live Azure egress installation/verification and deployment remain pending by instruction; no live changes. Synthetic populated-run backup/restore: `E:\APIScope\b3-backup-evidence\apiscope-20261222-173125` → `E:\APIScope\b3-restore-evidence\restored`; `synthetic-backup-run-1` read back successfully. Final cumulative ZIP: `E:\APIScope\ApiScope-Phase-4B-B3-Final-Corrected-20261222-172500.zip` (integrity, manifest and worktree parity passed; archive SHA-256 is in final response).

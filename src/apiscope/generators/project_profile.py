@@ -152,8 +152,10 @@ def parse_project_profile(data: Any) -> ProjectProfile:
 
     # 1. Parse Roles
     raw_roles = data.get("roles", [])
-    if not isinstance(raw_roles, list):
-        raise DefinitionError("Project profile 'roles' must be a list.")
+    if not isinstance(raw_roles, list) or len(raw_roles) > 100:
+        raise DefinitionError(
+            "Project profile 'roles' must be a list of at most 100 entries."
+        )
     roles: list[RoleRule] = []
     for idx, r in enumerate(raw_roles):
         if not isinstance(r, dict):
@@ -188,8 +190,10 @@ def parse_project_profile(data: Any) -> ProjectProfile:
 
     # 2. Parse State Transitions
     raw_transitions = data.get("state_transitions", [])
-    if not isinstance(raw_transitions, list):
-        raise DefinitionError("Project profile 'state_transitions' must be a list.")
+    if not isinstance(raw_transitions, list) or len(raw_transitions) > 200:
+        raise DefinitionError(
+            "Project profile 'state_transitions' must be a list of at most 200 entries."
+        )
     state_transitions: list[StateTransitionRule] = []
     for idx, s in enumerate(raw_transitions):
         if not isinstance(s, dict):
@@ -219,15 +223,22 @@ def parse_project_profile(data: Any) -> ProjectProfile:
                 endpoint=str(endpoint).strip(),
                 invalid_state_id=invalid_id,
                 invalid_state_name=str(invalid_name).strip(),
-                expected_status_range=[int(code) for code in status_range],
+                expected_status_range=[
+                    int(code)
+                    for code in status_range
+                    if type(code) is not bool and isinstance(code, int)
+                ]
+                or [400, 409],
                 body=body,
             )
         )
 
     # 3. Parse Business Invariants
     raw_invariants = data.get("business_invariants", [])
-    if not isinstance(raw_invariants, list):
-        raise DefinitionError("Project profile 'business_invariants' must be a list.")
+    if not isinstance(raw_invariants, list) or len(raw_invariants) > 200:
+        raise DefinitionError(
+            "Project profile 'business_invariants' must be a list of at most 200 entries."
+        )
     business_invariants: list[BusinessInvariantRule] = []
     for idx, b in enumerate(raw_invariants):
         if not isinstance(b, dict):
@@ -246,7 +257,12 @@ def parse_project_profile(data: Any) -> ProjectProfile:
         payload = b.get("payload", {})
         if not isinstance(payload, dict):
             payload = {}
-        first_status = int(b.get("first_expected_status", 200))
+        raw_first = b.get("first_expected_status", 200)
+        if type(raw_first) is bool or not isinstance(raw_first, int):
+            raise DefinitionError(
+                f"Business invariant at index {idx} has invalid 'first_expected_status'."
+            )
+        first_status = raw_first
         repeat_range = b.get("repeat_expected_status_range", [400, 409])
         if not isinstance(repeat_range, list) or not repeat_range:
             repeat_range = [400, 409]
@@ -260,7 +276,12 @@ def parse_project_profile(data: Any) -> ProjectProfile:
                 rule_type=str(rule_type).strip(),
                 payload=payload,
                 first_expected_status=first_status,
-                repeat_expected_status_range=[int(code) for code in repeat_range],
+                repeat_expected_status_range=[
+                    int(code)
+                    for code in repeat_range
+                    if type(code) is not bool and isinstance(code, int)
+                ]
+                or [400, 409],
             )
         )
 

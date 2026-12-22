@@ -1,0 +1,42 @@
+services:
+  dashboard:
+    image: apiscope:production
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env.production
+        required: true
+    environment:
+      APISCOPE_MODE: cloud
+      APISCOPE_ENV: production
+      APISCOPE_HOST: 0.0.0.0
+      APISCOPE_PORT: 8000
+      APISCOPE_DATA_ROOT: /var/lib/apiscope
+      APISCOPE_CLOUD_PUBLIC_EXECUTION_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${APISCOPE_HOST_PORT:-8000}:8000"
+    volumes:
+      - apiscope_data:/var/lib/apiscope
+    networks:
+      - apiscope
+    restart: unless-stopped
+    init: true
+    mem_limit: 640m
+    cpus: 1.0
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+
+volumes:
+  apiscope_data:
+
+networks:
+  apiscope:
+    name: apiscope
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: apiscope0

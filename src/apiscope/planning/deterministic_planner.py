@@ -142,6 +142,11 @@ class DeterministicTestPlanner:
         consistency_scenarios = self._plan_consistency_checks()
         scenarios.extend(consistency_scenarios)
 
+        # 9. Deterministic project-context scenarios (roles, state transitions, invariants)
+        ctx_scenarios, ctx_limitations = self._plan_intelligence_rules()
+        scenarios.extend(ctx_scenarios)
+        global_missing_prereqs.update(ctx_limitations)
+
         return scenarios, untestable, sorted(global_missing_prereqs)
 
     def _plan_positive_contract_test(
@@ -634,6 +639,280 @@ class DeterministicTestPlanner:
                 )
 
         return scenarios
+
+    def _match_contract_operations(self, endpoint_ref: str) -> list[CanonicalOperation]:
+        """Resolve an explicit 'METHOD /path' or '/path' rule reference to contract ops."""
+        ref = str(endpoint_ref or "").strip()
+        if not ref:
+            return []
+        parts = ref.split(None, 1)
+        if len(parts) == 2 and parts[0].upper() in {
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "HEAD",
+            "OPTIONS",
+        }:
+            method, path = parts[0].upper(), parts[1].strip()
+            return [
+                op
+                for op in self.contract.operations
+                if op.readiness != OperationReadiness.BLOCKED
+                and op.method == method
+                and op.path == path
+            ]
+        return [
+            op
+            for op in self.contract.operations
+            if op.readiness != OperationReadiness.BLOCKED and op.path == ref
+        ]
+
+    def _plan_intelligence_rules(self) -> tuple[list[TestScenario], set[str]]:
+        """Derive deterministic role, state-transition, and business-invariant scenarios."""
+        if self.intelligence is None:
+            return [], set()
+        scenarios: list[TestScenario] = []
+        limitations: set[str] = {
+            str(w) for w in self.intelligence.warnings if str(w).strip()
+        }
+
+        for role_rule in self.intelligence.auth.role_rules:
+            if not isinstance(role_rule, dict):
+                continue
+            role_name = str(role_rule.get("role_name", "")).strip()
+            token_var = str(role_rule.get("token_variable", f"{{{role_name}_token}}"))
+            if not role_name:
+                continue
+            for ep_ref in role_rule.get("forbidden_endpoints", []):
+                matched = self._match_contract_operations(str(ep_ref))
+                if not matched:
+                    limitations.add(
+                        f"limitation:unmatched_role_rule_endpoint:{role_name}:{ep_ref}"
+                    )
+                    continue
+                for op in matched:
+                    sig = f"{op.method} {op.path}"
+                    scn_id = self._next_id(op.module, "ROLE")
+                    step = ScenarioStep(
+                        step_number=1,
+                        method=op.method,
+                        path=op.path,
+                        description=f"Send {sig} with role '{role_name}' token ({token_var})",
+                        request_template={"auth_token_var": token_var},
+                        expected_status=["403"],
+                        oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                        expected_outcome=f"Role '{role_name}' is denied access to {sig} with HTTP 403",
+                    )
+                    scenarios.append(
+                        TestScenario(
+                            scenario_id=scn_id,
+                            title=f"Role Restriction ({role_name} forbidden): {sig}",
+                            description=f"Verify configured role '{role_name}' cannot access restricted endpoint {sig}.",
+                            category=ScenarioCategory.AUTH_SECURITY,
+                            priority=ScenarioPriority.HIGH,
+                            origin=ScenarioOrigin.DETERMINISTIC,
+                            target_module=op.module,
+                            target_endpoints=[sig],
+                            related_rule=f"role:{role_name}",
+                            preconditions=[
+                                f"Authenticate as '{role_name}' using {token_var}"
+                            ],
+                            steps=[step],
+                            risk_classification=RiskClassification.HIGH,
+                            confidence=VerificationStatus.CONFIRMED,
+                            missing_dependencies=[f"role_token:{token_var}"],
+                            approval_status=DefinitionStatus.APPROVED,
+                            rationale=f"Configured project role rule forbids '{role_name}' on {sig}.",
+                        )
+                    )
+            for ep_ref in role_rule.get("allowed_endpoints", []):
+                matched = self._match_contract_operations(str(ep_ref))
+                if not matched:
+                    limitations.add(
+                        f"limitation:unmatched_role_rule_endpoint:{role_name}:{ep_ref}"
+                    )
+                    continue
+                for op in matched:
+                    sig = f"{op.method} {op.path}"
+                    scn_id = self._next_id(op.module, "ROLE")
+                    step = ScenarioStep(
+                        step_number=1,
+                        method=op.method,
+                        path=op.path,
+                        description=f"Send {sig} with authorized role '{role_name}' token ({token_var})",
+                        request_template={"auth_token_var": token_var},
+                        expected_status=["200", "201", "204"],
+                        oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                        expected_outcome=f"Role '{role_name}' is permitted access to {sig}",
+                    )
+                    scenarios.append(
+                        TestScenario(
+                            scenario_id=scn_id,
+                            title=f"Role Access ({role_name} allowed): {sig}",
+                            description=f"Verify configured role '{role_name}' can access permitted endpoint {sig}.",
+                            category=ScenarioCategory.AUTH_SECURITY,
+                            priority=ScenarioPriority.MEDIUM,
+                            origin=ScenarioOrigin.DETERMINISTIC,
+                            target_module=op.module,
+                            target_endpoints=[sig],
+                            related_rule=f"role:{role_name}",
+                            preconditions=[
+                                f"Authenticate as '{role_name}' using {token_var}"
+                            ],
+                            steps=[step],
+                            risk_classification=RiskClassification.MEDIUM,
+                            confidence=VerificationStatus.CONFIRMED,
+                            missing_dependencies=[f"role_token:{token_var}"],
+                            approval_status=DefinitionStatus.APPROVED,
+                            rationale=f"Configured project role rule permits '{role_name}' on {sig}.",
+                        )
+                    )
+
+        for rule in self.intelligence.business_rules:
+            matched = self._match_contract_operations(rule.endpoint)
+            if not matched:
+                limitations.add(
+                    f"limitation:unmatched_business_rule_endpoint:{rule.rule_id}:{rule.endpoint}"
+                )
+                continue
+            for op in matched:
+                sig = f"{op.method} {op.path}"
+                if rule.rule_type == "state_transition":
+                    scn_id = self._next_id(op.module, "STATE")
+                    status_range = [
+                        str(c)
+                        for c in rule.details.get("expected_status_range", [400, 409])
+                    ]
+                    invalid_name = str(
+                        rule.details.get("invalid_state_name", "INVALID")
+                    )
+                    body = dict(rule.details.get("body") or {})
+                    if "invalid_state_id" in rule.details:
+                        body.setdefault(
+                            "target_state_id", rule.details["invalid_state_id"]
+                        )
+                    step = ScenarioStep(
+                        step_number=1,
+                        method=op.method,
+                        path=op.path,
+                        description=rule.description,
+                        request_template={"body": body},
+                        expected_status=status_range or ["400", "409"],
+                        oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                        expected_outcome=f"Invalid state transition ({invalid_name}) is rejected with status in {status_range}",
+                    )
+                    scenarios.append(
+                        TestScenario(
+                            scenario_id=scn_id,
+                            title=f"State Transition ({invalid_name}): {sig}",
+                            description=rule.description,
+                            category=ScenarioCategory.WORKFLOW_STATE_TRANSITION,
+                            priority=ScenarioPriority.HIGH,
+                            origin=ScenarioOrigin.DETERMINISTIC,
+                            target_module=op.module,
+                            target_endpoints=[sig],
+                            related_rule=rule.rule_id,
+                            steps=[step],
+                            risk_classification=RiskClassification.HIGH,
+                            confidence=VerificationStatus.CONFIRMED,
+                            approval_status=DefinitionStatus.APPROVED,
+                            rationale=f"Derived from declared state transition rule '{rule.rule_id}'.",
+                        )
+                    )
+                else:
+                    inv_type = str(
+                        rule.details.get("rule_type", rule.rule_type) or "invariant"
+                    ).strip()
+                    if inv_type not in {
+                        "single_use",
+                        "idempotency",
+                        "custom_positive",
+                        "custom_negative",
+                    }:
+                        limitations.add(
+                            f"limitation:unsupported_business_rule:{rule.rule_id}:{inv_type}"
+                        )
+                        continue
+                    payload = dict(rule.details.get("payload") or {})
+                    first_status = str(rule.details.get("first_expected_status", 200))
+                    repeat_range = [
+                        str(c)
+                        for c in rule.details.get(
+                            "repeat_expected_status_range", [400, 409]
+                        )
+                    ]
+                    if inv_type == "custom_positive":
+                        steps = [
+                            ScenarioStep(
+                                step_number=1,
+                                method=op.method,
+                                path=op.path,
+                                description=rule.description,
+                                request_template={"body": payload},
+                                expected_status=[first_status],
+                                oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                                expected_outcome=rule.description,
+                            )
+                        ]
+                    elif inv_type == "custom_negative":
+                        steps = [
+                            ScenarioStep(
+                                step_number=1,
+                                method=op.method,
+                                path=op.path,
+                                description=rule.description,
+                                request_template={"body": payload},
+                                expected_status=repeat_range or ["400", "409"],
+                                oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                                expected_outcome=rule.description,
+                            )
+                        ]
+                    else:
+                        steps = [
+                            ScenarioStep(
+                                step_number=1,
+                                method=op.method,
+                                path=op.path,
+                                description=rule.description,
+                                request_template={"body": payload},
+                                expected_status=[first_status],
+                                oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                                expected_outcome=rule.description,
+                            ),
+                            ScenarioStep(
+                                step_number=2,
+                                method=op.method,
+                                path=op.path,
+                                description=f"Repeat call to enforce {inv_type} rule '{rule.rule_id}'",
+                                request_template={"body": payload},
+                                expected_status=[first_status]
+                                if inv_type == "idempotency"
+                                else (repeat_range or ["400", "409"]),
+                                oracle_type=OracleType.INDEPENDENT_REQUIREMENT,
+                                expected_outcome=f"Repeat {inv_type} request satisfies configured invariant",
+                            ),
+                        ]
+                    scenarios.append(
+                        TestScenario(
+                            scenario_id=self._next_id(op.module, "INV"),
+                            title=f"Business Invariant ({rule.rule_id}): {sig}",
+                            description=rule.description,
+                            category=ScenarioCategory.DOMAIN_INVARIANT,
+                            priority=ScenarioPriority.HIGH,
+                            origin=ScenarioOrigin.DETERMINISTIC,
+                            target_module=op.module,
+                            target_endpoints=[sig],
+                            related_rule=rule.rule_id,
+                            steps=steps,
+                            risk_classification=RiskClassification.HIGH,
+                            confidence=VerificationStatus.CONFIRMED,
+                            approval_status=DefinitionStatus.APPROVED,
+                            rationale=f"Derived from declared business invariant '{rule.rule_id}'.",
+                        )
+                    )
+        return scenarios, limitations
 
     def _synthesize_sample_payload(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Synthesize sample payload conforming to object schema properties."""

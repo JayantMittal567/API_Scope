@@ -42,6 +42,7 @@ htmlcov/
 
 # Local environment variables and credentials
 .env
+.env.production
 .env.local
 .env.*.local
 credentials.json
@@ -66,6 +67,8 @@ credentials.yaml
 # ApiScope runtime artifacts and state
 .apiscope/
 test_out/
+ApiScope-agent/build/
+ApiScope-agent/release/
 
 # Operating system files
 .DS_Store
