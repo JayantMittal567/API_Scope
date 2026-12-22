@@ -1,4 +1,41 @@
-# Phase 4B B1 Cloud Foundation — continuation & AGY audit repair 2026-12-22
+# Phase 4B Final B1/B2 Audit Corrections (B-01–B-04) — Complete 2026-12-22
+
+- **Branch & HEAD:** `feat/v1-projects-local-runner` at `397fceedf13c34b1cb40bff2d38ae89830bbd9a8` (all changes unstaged).
+- **Fixed B-01–B-04:**
+  - **B-01 (`src/apiscope/web/cloud_runner.py`):** Updated `_validate_evidence_tree` to track structural paths and exclude validated metadata maps (`run.source_fingerprints`, `mutation.report.targets`) from key-name secret-context inference while preserving recursive rejection of unredacted secrets and raw captures everywhere.
+  - **B-02 (`src/apiscope/definitions/environment.py`, `src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`, `ApiScope-agent/src/apiscope_agent/secrets.py`):** Unified `parse_secret_reference` grammar supporting slash-namespaced opaque keys (e.g., `secretref:qa/api_token`) while rejecting traversal/control/whitespace forms and blocking unprefixed `LocalSecretResolver` lookups of unrelated process/cloud/LLM/OS env variables.
+  - **B-03 (`src/apiscope/web/cloud_runner.py`, `ApiScope-agent/src/apiscope_agent/snapshot.py`, `ApiScope-agent/src/apiscope_agent/executor.py`, `ApiScope-agent/src/apiscope_agent/sanitizer.py`):** Normalized `suite_path` in snapshots, computed `file_hashes` on exact transmitted UTF-8 bytes while preserving raw on-disk `source_fingerprints` provenance, normalized `.` segments safely in `_safe_rel_key` after traversal checks, and preserved `VIRTUAL_SNAPSHOT_ROOT` provenance paths.
+  - **B-04 (`ApiScope-agent/src/apiscope_agent/executor.py`):** Added `_DispatchTrackingTransport` per execution attempt so `ExecutionOutcome.dispatch_attempted` accurately reflects prior target dispatches on `JobCanceledError`/revocation/lease loss across both suite and mutation baseline runs while keeping pre-dispatch rejections `False`.
+- **Verification:** Server gate (`107 passed in 43.09s`), runner gate (`38 passed in 1.98s`), scoped `ruff check`, `ruff format --check` (`28` files), `compileall`, and CRLF-aware `git diff --check` passed; cumulative review ZIP generated outside repository.
+
+# Phase 4B Directed B2 Server & Runner Corrections (F01–F05) — Complete 2026-12-22
+
+- **Branch & HEAD:** `feat/v1-projects-local-runner` at `397fceedf13c34b1cb40bff2d38ae89830bbd9a8` (all changes unstaged).
+- **Fixed F01–F05:**
+  - **F01:** Serialized `revoke_runner`, `claim_next_job`, `heartbeat_job`, `progress_job`, and `submit_result` under `_claim_lock` / `file_lock(workspace)` with active-runner revalidation (`401 runner_unauthorized` on post-auth revocation).
+  - **F02:** Added bounded recursive evidence tree validation (`_validate_evidence_tree`) across full result submissions (including nested assertion `expected`/`actual`, mutation reports, metadata) and progress updates, rejecting nested raw captures/bodies and unredacted secrets (`422`) while preserving masked credentials and structured values.
+  - **F03:** Added initial and heartbeat-renewed `lease_expires_at` deadline parsing and pre-dispatch expiry checks in `ApiScope-agent/src/apiscope_agent/runner.py` (zero dispatches on expired/malformed claims, mid-suite abort on expiry, truthful `outcome_uncertain`).
+  - **F04:** Normalized omitted/null `timeout` (`30.0`) and `max_retries` (`0`) into `req_copy` in `_validate_manual_definition`.
+  - **F05:** Required non-null `run` for `COMPLETED` `suite_run`/`contextual_suite`/`manual_lab` and both `run` + `mutation` for `COMPLETED` `mutation_campaign` in both API and repository boundaries (`422 missing_required_evidence`), preserving `FAILED`/`CANCELED` without evidence.
+- **Verification:** Affected server gate (`106` tests) and runner gate (`33` tests) verified; scoped Ruff, format, compileall, and diff checks passed; cumulative B2 review ZIP generated outside repo.
+
+# Phase 4B B2.1 Runner Server Implementation — Complete 2026-12-22
+
+- **Branch & HEAD:** `feat/v1-projects-local-runner` at `397fceedf13c34b1cb40bff2d38ae89830bbd9a8` (all changes unstaged; `ApiScope-agent/` untouched).
+- **Implemented (S1–S5):**
+  - **S1 (`src/apiscope/data/repositories.py`):** Extended `history.sqlite` `jobs`/`job_events` schemas & idempotent migration (`contextual_suite`, `manual_lab`, `CLAIMED`, lease/snapshot/idempotency/uncertainty columns), single-transaction `submit_runner_result` reusing `RunRepository._insert_run_in_conn`, `cloud.db` `cloud_active_leases`, per-user project cap (`10`), per-project (`5`) & per-user (`10`) active runner caps, and lease/revocation reconciliation helpers.
+  - **S2 (`src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`, `src/apiscope/web/analysis_api.py`):** Project job enqueue (`/jobs/suite`, `/jobs/manual-lab`, `/jobs/mutation`), list, detail, and cancel endpoints; server-side `TestPlanCompiler` compilation for `contextual_suite`; immutable `canonical_fingerprint` snapshots; `ExecutionSafetyPolicy.authorize_execution_policy(...)` gating; public execution disabled (`403 public_execution_disabled`); project-scoped A5–A7 + mutation report endpoints over `{project_root}/history.sqlite` (`read_only=True`).
+  - **S3 & S4 (`src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`):** Bearer + `X-ApiScope-Contract: 1.0` `/api/runners/claim`, `/heartbeat`, `/progress`, `/result` (`32 KiB` control / `2 MiB` result body bounds, strict non-finite JSON rejection, raw body/capture/credential/query rejection, atomic single-transaction persistence, duplicate idempotency vs `409 attempt_conflict`, revocation/startup/expiry reconciliation without requeue).
+  - **S5 (`tests/integration/test_cloud_runner_b2.py`):** Directed integration tests covering cross-tenant isolation, concurrent claims, global/user/project/runner capacity limits, expired leases, stale attempts, cancel races, revoked credentials, duplicate/conflicting results, atomic rollback, restart reconciliation, contextual compilation, and malformed/oversized/sensitive evidence.
+- **Verification:** Consolidated focused suite (`test_cloud_runner_b2.py`, `test_cloud_foundation.py`, `test_analysis_api.py`, `test_web_jobs_api.py`, `test_web_job_lifespan.py`, `test_job_repository.py`, `test_repositories.py`): **102 passed**; scoped `ruff check`, `ruff format --check`, `compileall`, and CRLF-aware `git diff --check` passed. Full repository suite deferred to B3 acceptance.
+- **Next:** Review B2.1 implementation & review ZIP, then proceed to B2.2 / B3 when authorized.
+
+## B2.1 runner server continuation (partial)
+
+- Added hashed, ten-minute project pairing codes with atomic single-use redemption, strict `1.0` contract check, hashed runner credentials, project runner listing and revocation. The agent directory was not inspected or changed.
+- Focused cloud auth/runner regression tests: **15 passed**; the full B2.1 gate is not complete.
+- Remaining exact scope: runner bearer-authenticated `claim`/`heartbeat`/`progress`/`result`, atomic `history.sqlite` job leases and terminal persistence, pairing/revocation reconciliation, project job enqueue/list/cancel, and bounded result validation/idempotent receipts. The current pairing-only slice is not runner protocol ready. Keep public cloud execution disabled.
+- Starting HEAD observed: `397fceedf13c34b1cb40bff2d38ae89830bbd9a8` (the request-listed accepted B1 HEAD `2340c211d96fcac7d8575eee27020afb5f117458` did not match; the newer worktree was preserved).
 
 - Baseline: `feat/v1-projects-local-runner` at `313c547353143134477e288aca31d84f4f6d4b23`.
 - Added explicit local/cloud configuration; cloud routes use separate SQLite accounts/sessions/projects and trusted UUID roots, enforcing sanitized `422 invalid_request` validation errors, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, bounded request bodies, strict `Origin`/session CSRF across all state-changing endpoints (including logout and plan creation), project-bound HMAC suite revisions, atomic writes, and symlink/YAML/ref-expansion bounds.

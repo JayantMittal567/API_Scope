@@ -179,6 +179,46 @@ def test_cloud_requires_secure_configuration_and_password_policy(tmp_path, monke
     )
 
 
+def test_runner_pairing_is_single_use_project_owned_and_revocable(
+    tmp_path, monkeypatch
+):
+    client = _client(tmp_path, monkeypatch)
+    _register(client, "runner@example.com")
+    client.post(
+        "/api/auth/login",
+        json={"email": "runner@example.com", "password": "LongPassword123"},
+    )
+    csrf = client.get("/api/auth/me").json()["csrf_token"]
+    project = client.post(
+        "/api/projects", json={"name": "Runner project"}, headers={"X-CSRF-Token": csrf}
+    ).json()
+    pairing = client.post(
+        f"/api/projects/{project['id']}/runners/pairing-codes",
+        json={"name": "Agent"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert pairing.status_code == 201
+    body = {
+        "pairing_code": pairing.json()["pairing_code"],
+        "contract_version": "1.0",
+        "agent_version": "0.1.0",
+        "platform": "test",
+    }
+    paired = client.post("/api/runners/pair", json=body)
+    assert paired.status_code == 201
+    assert paired.json()["project_id"] == project["id"]
+    assert client.post("/api/runners/pair", json=body).status_code == 401
+    runners = client.get(f"/api/projects/{project['id']}/runners").json()["items"]
+    assert len(runners) == 1
+    revoked = client.post(
+        f"/api/projects/{project['id']}/runners/{runners[0]['runner_id']}/revoke",
+        json={},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert revoked.status_code == 200
+    assert revoked.json()["status"] == "REVOKED"
+
+
 def _authed_project(tmp_path, monkeypatch, email="owner@example.com"):
     client = _client(tmp_path, monkeypatch)
     assert _register(client, email).status_code == 201

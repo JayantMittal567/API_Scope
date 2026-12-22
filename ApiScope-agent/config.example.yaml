@@ -1,0 +1,30 @@
+# Sample ApiScope Local Runner configuration (no real secrets)
+# Copy to ~/.apiscope-agent/config.yaml or set APISCOPE_AGENT_CONFIG.
+# Pairing populates runner_id, project_id, and runner_token automatically.
+
+cloud_url: https://apiscope-cloud.example.com
+contract_version: "1.0"
+
+# Explicitly authorized local target origins (scheme://host:port).
+# Cloud project target_origin values MUST match one of these origins.
+allowed_targets:
+  - http://127.0.0.1:8080
+  - http://localhost:3000
+
+# Optional path to a local-only YAML/JSON file mapping secretref keys to values.
+# Never commit or upload secrets_file.
+# secrets_file: C:/Users/you/.apiscope-agent/secrets.yaml
+
+# Optional custom CA PEM bundle for HTTPS cloud connections (TLS verification is always enabled).
+# ca_bundle: /path/to/corporate-ca.pem
+
+# Set true to force READ_ONLY mode locally regardless of job settings.
+read_only: false
+
+# Polling and heartbeat bounds (overridden by server /pair policy when paired)
+poll_base_interval_s: 2.0
+poll_max_interval_s: 15.0
+poll_jitter_ratio: 0.2
+heartbeat_interval_s: 15.0
+lease_ttl_s: 60.0
+request_timeout_s: 30.0

@@ -1,3 +1,21 @@
+# 2026-12-22 — Phase 4B Final B1/B2 Audit Corrections (B-01–B-04)
+- Fixed B-01 (`cloud_runner.py`), B-02 (`definitions/environment.py`, `cloud.py`, `cloud_runner.py`, `apiscope_agent/secrets.py`), B-03 (`cloud_runner.py`, `apiscope_agent/snapshot.py`, `executor.py`, `sanitizer.py`), and B-04 (`apiscope_agent/executor.py`) on `feat/v1-projects-local-runner` (`397fceedf13c34b1cb40bff2d38ae89830bbd9a8`).
+- Added directed B-01–B-04 regressions in `tests/integration/test_cloud_runner_b2.py`, `ApiScope-agent/tests/test_secrets.py`, `ApiScope-agent/tests/test_snapshots.py`, and `ApiScope-agent/tests/test_runner_lifecycle.py`.
+- Verification after final code edits: server gate (**107 passed in 43.09s**), runner gate (**38 passed in 1.98s**), scoped `ruff check` & `ruff format --check` (**28** files), `compileall`, and CRLF-aware `git diff --check` passed (full repo suite deferred to B3).
+- Updated `.ai/HANDOFF.md` and `.ai/REPORT.md`, and produced one final cumulative review ZIP outside the repository.
+
+# 2026-12-22 — Phase 4B Directed B2 Server & Runner Corrections (F01–F05)
+- Fixed F01–F05 across `src/apiscope/data/repositories.py`, `src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`, `ApiScope-agent/src/apiscope_agent/runner.py`, `ApiScope-agent/tests/test_runner_lifecycle.py`, and `tests/integration/test_cloud_runner_b2.py`.
+- Added directed regressions for F01 revocation races (`claim`/`heartbeat`/`progress`/`result`), F02 nested sensitive evidence & progress, F03 pre-expired/malformed/mid-suite/renewed runner lease deadlines, F04 Manual Lab omitted defaults, F05 empty completion rejection, plus actual `create_web_app` + `ApiScope-agent` E2E execution of all 4 job types.
+- Post-edit verification: server gate passed, runner gate (`ApiScope-agent/tests`) passed, scoped Ruff/format/compileall/diff checks passed (full repo suite deferred to B3).
+- Updated `.ai/PHASE_4B_API_CONTRACT.md`, `.ai/HANDOFF.md`, `.ai/REPORT.md`, and produced cumulative B2 server + runner review ZIP outside repo.
+
+# 2026-12-22 — Phase 4B B2.1 Runner Server Implementation Complete
+- Completed S1–S5 across `src/apiscope/data/repositories.py`, `src/apiscope/web/cloud.py`, `src/apiscope/web/cloud_runner.py`, `src/apiscope/web/analysis_api.py`, and `tests/integration/test_cloud_runner_b2.py` on `feat/v1-projects-local-runner` (`397fceedf13c34b1cb40bff2d38ae89830bbd9a8`), leaving `ApiScope-agent/` untouched.
+- Implemented project-owned job enqueue/list/detail/cancel (`suite_run`, server-compiled `contextual_suite`, `manual_lab`, `mutation_campaign`), immutable SHA-256 snapshots, `ExecutionSafetyPolicy` + `target_mode="local"` gating, bearer + `X-ApiScope-Contract: 1.0` runner `claim`/`heartbeat`/`progress`/`result`, global/user/project/runner capacity bounds, bounded/sanitized result ingestion, single-transaction SQLite persistence + idempotent receipts, revocation/expiry/startup reconciliation without requeue, and project-scoped A5–A7 + mutation report routes.
+- Consolidated focused gate (7 test modules): **102 passed**; scoped `ruff check`, `ruff format --check`, `compileall`, and CRLF-aware `git diff --check` passed (full suite deferred to B3).
+- Updated `.ai/PHASE_4B_API_CONTRACT.md`, `.ai/HANDOFF.md`, `.ai/REPORT.md`, and generated timestamped review ZIP outside repo; all changes remain unstaged.
+
 # 2026-12-22 — Phase 4B B1 Final Targeted Corrections (R01–R04)
 - R01–R04 fixed: `create_web_app()` honors `APISCOPE_MODE=cloud` without `app_config` and fails closed on invalid/loopback config; `custom_positive` preserves `first_expected_status` while unsupported invariant types emit explicit limitations; `parse_openapi_spec` shares one aggregate `$ref` expansion budget; malformed `Origin`/`target_origin` URLs return sanitized `403`/`422`.
 - Focused affected B1 gate (12 files): **162 passed**; scoped Ruff check/format and CRLF-aware diff check passed (full suite deferred to B3).
@@ -403,3 +421,15 @@
 - Regression coverage includes project and plan isolation, context/spec inputs, generated suites/plans, approval/revocation, changed-fingerprint rejection, unavailable execution route and local auth/planning regressions.
 - Directed focused batch: **75 passed**; scoped Ruff/format and CRLF-aware diff passed. Full suite intentionally not run.
 - Project run analysis/comparison/coverage/mutation/quality/assistant/export is intentionally deferred to B2 with project-owned execution persistence; no B2 implementation or live execution was added.
+# 2026-12-22 — B2.1 Runner Server (partial)
+- Added project-owned expiring hashed pairing codes, atomic single-use redemption, hashed runner credentials, listing and revocation; contract version is checked at pair time.
+- Left `ApiScope-agent/` untouched. Public target execution remains unavailable.
+- Focused cloud regression file: **15 passed**; scoped checks and protocol-wide affected gate remain to be run.
+- B2.1 is incomplete: claim/heartbeat/progress/result, same-history.sqlite atomic job/run/report persistence, job lifecycle routes, limits and restart/revocation reconciliation are outstanding.
+- Observed baseline HEAD differed from requested accepted B1 HEAD; preserved the current branch and worktree without reset.
+# 2026-12-22 — B2.1 Runner Server (partial)
+- Added project-owned expiring hashed pairing codes, atomic single-use redemption, hashed runner credentials, listing and revocation; contract version is checked at pair time.
+- Left `ApiScope-agent/` untouched. Public target execution remains unavailable.
+- Focused cloud regression file: **15 passed**; scoped checks and protocol-wide affected gate remain to be run.
+- B2.1 is incomplete: claim/heartbeat/progress/result, same-history.sqlite atomic job/run/report persistence, job lifecycle routes, limits and restart/revocation reconciliation are outstanding.
+- Observed baseline HEAD differed from requested accepted B1 HEAD; preserved the current branch and worktree without reset.

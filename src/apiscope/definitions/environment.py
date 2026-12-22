@@ -4,6 +4,7 @@ Provides environment loading, secret identification, and credential redaction,
 allowing identical test definitions to execute across multiple targets.
 """
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,34 @@ from typing import Any
 import yaml
 
 from apiscope.core.exceptions import DefinitionError
+
+SECRETREF_PREFIX = "secretref:"
+_SECRETREF_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def parse_secret_reference(value: str) -> str | None:
+    """Validate an opaque 'secretref:<key>' identifier and return its key, or None.
+
+    Permits optional slash-delimited namespaces (e.g. 'secretref:qa/api_token')
+    while rejecting empty, whitespace, control, backslash, and '.'/'..' segments
+    so references remain strictly opaque lookup keys rather than filesystem paths.
+    """
+    if (
+        not isinstance(value, str)
+        or not value.startswith(SECRETREF_PREFIX)
+        or any(ord(ch) <= 32 or ord(ch) == 127 for ch in value)
+    ):
+        return None
+    key = value[len(SECRETREF_PREFIX) :]
+    if not key or len(key) > 240 or ".." in key or "\\" in key:
+        return None
+    segments = key.split("/")
+    if any(
+        not seg or seg == "." or not _SECRETREF_SEGMENT_RE.fullmatch(seg)
+        for seg in segments
+    ):
+        return None
+    return key
 
 
 @dataclass

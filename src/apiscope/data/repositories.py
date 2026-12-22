@@ -12,6 +12,7 @@ import math
 import re
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -39,11 +40,21 @@ REQUIRED_TABLES: frozenset[str] = frozenset(
     }
 )
 
-JOB_TYPES = frozenset({"suite_run", "guided_preview", "mutation_campaign"})
+LOCAL_JOB_TYPES = frozenset({"suite_run", "guided_preview", "mutation_campaign"})
+JOB_TYPES = frozenset(
+    {
+        "suite_run",
+        "guided_preview",
+        "mutation_campaign",
+        "contextual_suite",
+        "manual_lab",
+    }
+)
 JOB_STATUSES = frozenset(
-    {"QUEUED", "RUNNING", "CANCELING", "COMPLETED", "FAILED", "CANCELED"}
+    {"QUEUED", "CLAIMED", "RUNNING", "CANCELING", "COMPLETED", "FAILED", "CANCELED"}
 )
 TERMINAL_JOB_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELED"})
+RUNNER_SNAPSHOT_MAX = 4 * 1024 * 1024
 JOB_PAYLOAD_FIELDS = {
     "suite_run": frozenset(
         {
@@ -227,6 +238,23 @@ class JobRecord:
     started_at: str | None
     finished_at: str | None
     updated_at: str
+    runner_id: str | None = None
+    attempt_id: str | None = None
+    lease_expires_at: str | None = None
+    snapshot_sha256: str | None = None
+    inputs_snapshot_json: str | None = None
+    execution_target_origin: str | None = None
+    environment_snapshot_json: str | None = None
+    last_progress_seq: int = 0
+    result_origin: str | None = None
+    outcome_uncertain: bool = False
+    idempotency_key: str | None = None
+    result_payload_sha256: str | None = None
+    mutation_report_id: str | None = None
+
+
+class RunnerPairingLimitError(Exception):
+    """Raised when project or user active runner limits are reached."""
 
 
 @dataclass(frozen=True)
@@ -544,8 +572,8 @@ def _jobs_table_sql(table_name: str = "jobs") -> str:
         raise ValueError("Invalid jobs table name")
     return f"""CREATE TABLE IF NOT EXISTS {table_name} (
         job_id TEXT PRIMARY KEY,
-        job_type TEXT NOT NULL CHECK(job_type IN ('suite_run','guided_preview','mutation_campaign')),
-        status TEXT NOT NULL CHECK(status IN ('QUEUED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
+        job_type TEXT NOT NULL CHECK(job_type IN ('suite_run','guided_preview','mutation_campaign','contextual_suite','manual_lab')),
+        status TEXT NOT NULL CHECK(status IN ('QUEUED','CLAIMED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
         payload_json TEXT NOT NULL,
         safety_mode TEXT NOT NULL CHECK(safety_mode IN ('READ_ONLY','PERMIT_MUTATIONS','PERMIT_ALL')),
         actor_session_id TEXT NOT NULL,
@@ -562,10 +590,35 @@ def _jobs_table_sql(table_name: str = "jobs") -> str:
         started_at TEXT,
         finished_at TEXT,
         updated_at TEXT NOT NULL,
+        runner_id TEXT,
+        attempt_id TEXT,
+        lease_expires_at TEXT,
+        snapshot_sha256 TEXT,
+        inputs_snapshot_json TEXT,
+        execution_target_origin TEXT,
+        environment_snapshot_json TEXT,
+        last_progress_seq INTEGER NOT NULL DEFAULT 0,
+        result_origin TEXT,
+        outcome_uncertain INTEGER NOT NULL DEFAULT 0 CHECK(outcome_uncertain IN (0,1)),
+        idempotency_key TEXT,
+        result_payload_sha256 TEXT,
+        mutation_report_id TEXT,
         CHECK(progress_total IS NULL OR progress_current <= progress_total),
         CHECK((status IN ('COMPLETED','FAILED','CANCELED') AND finished_at IS NOT NULL) OR
-              (status IN ('QUEUED','RUNNING','CANCELING') AND finished_at IS NULL)),
+              (status IN ('QUEUED','CLAIMED','RUNNING','CANCELING') AND finished_at IS NULL)),
         FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE SET NULL
+    )"""
+
+
+def _job_events_table_sql(table_name: str = "job_events") -> str:
+    if table_name not in {"job_events", "job_events_b2_new"}:
+        raise ValueError("Invalid job_events table name")
+    return f"""CREATE TABLE IF NOT EXISTS {table_name} (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK(event_type IN ('QUEUED','CLAIMED','RUNNING','PROGRESS','CANCELING','CANCELED','COMPLETED','FAILED','INFO','WARNING')),
+        status TEXT NOT NULL CHECK(status IN ('QUEUED','CLAIMED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
+        message TEXT NOT NULL, data_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
     )"""
 
 
@@ -612,14 +665,27 @@ def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
     if row is None:
         return
     schema_sql = row[0] or ""
-    if "mutation_campaign" in schema_sql:
+    events_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='job_events'"
+    ).fetchone()
+    events_sql = (events_row[0] or "") if events_row is not None else ""
+    jobs_ready = (
+        "mutation_campaign" in schema_sql
+        and "contextual_suite" in schema_sql
+        and "CLAIMED" in schema_sql
+        and "attempt_id" in schema_sql
+    )
+    events_ready = (
+        events_row is None or "CHECK" not in events_sql or "CLAIMED" in events_sql
+    )
+    if jobs_ready and events_ready:
         return
     if not all(kind in schema_sql for kind in ("suite_run", "guided_preview")):
         raise sqlite3.DatabaseError("Unsupported existing jobs schema")
     indexes = [
         item[0]
         for item in conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='jobs' "
+            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name IN ('jobs','job_events') "
             "AND sql IS NOT NULL ORDER BY name"
         )
     ]
@@ -631,7 +697,22 @@ def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
         current = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
         ).fetchone()
-        if current is not None and "mutation_campaign" in (current[0] or ""):
+        cur_sql = (current[0] or "") if current is not None else ""
+        cur_events = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='job_events'"
+        ).fetchone()
+        cur_ev_sql = (cur_events[0] or "") if cur_events is not None else ""
+        if (
+            current is not None
+            and "contextual_suite" in cur_sql
+            and "CLAIMED" in cur_sql
+            and "attempt_id" in cur_sql
+            and (
+                cur_events is None
+                or "CHECK" not in cur_ev_sql
+                or "CLAIMED" in cur_ev_sql
+            )
+        ):
             _create_mutation_report_schema(conn)
             if conn.execute("PRAGMA foreign_key_check").fetchall():
                 raise sqlite3.IntegrityError(
@@ -639,32 +720,68 @@ def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
                 )
             conn.commit()
             return
-        conn.execute(_jobs_table_sql("jobs_mutation_new"))
-        columns = [
-            "job_id",
-            "job_type",
-            "status",
-            "payload_json",
-            "safety_mode",
-            "actor_session_id",
-            "progress_current",
-            "progress_total",
-            "progress_message",
-            "run_id",
-            "result_json",
-            "error_code",
-            "error_message",
-            "cancel_requested",
-            "events_truncated_before_id",
-            "created_at",
-            "started_at",
-            "finished_at",
-            "updated_at",
-        ]
-        names = ",".join(columns)
-        conn.execute(f"INSERT INTO jobs_mutation_new({names}) SELECT {names} FROM jobs")
-        conn.execute("DROP TABLE jobs")
-        conn.execute("ALTER TABLE jobs_mutation_new RENAME TO jobs")
+        if not (
+            "contextual_suite" in cur_sql
+            and "CLAIMED" in cur_sql
+            and "attempt_id" in cur_sql
+        ):
+            existing_cols = [
+                r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            ]
+            target_cols = [
+                "job_id",
+                "job_type",
+                "status",
+                "payload_json",
+                "safety_mode",
+                "actor_session_id",
+                "progress_current",
+                "progress_total",
+                "progress_message",
+                "run_id",
+                "result_json",
+                "error_code",
+                "error_message",
+                "cancel_requested",
+                "events_truncated_before_id",
+                "created_at",
+                "started_at",
+                "finished_at",
+                "updated_at",
+                "runner_id",
+                "attempt_id",
+                "lease_expires_at",
+                "snapshot_sha256",
+                "inputs_snapshot_json",
+                "execution_target_origin",
+                "environment_snapshot_json",
+                "last_progress_seq",
+                "result_origin",
+                "outcome_uncertain",
+                "idempotency_key",
+                "result_payload_sha256",
+                "mutation_report_id",
+            ]
+            common_cols = [c for c in target_cols if c in existing_cols]
+            names = ",".join(common_cols)
+            conn.execute(_jobs_table_sql("jobs_mutation_new"))
+            conn.execute(
+                f"INSERT INTO jobs_mutation_new({names}) SELECT {names} FROM jobs"
+            )
+            conn.execute("DROP TABLE jobs")
+            conn.execute("ALTER TABLE jobs_mutation_new RENAME TO jobs")
+        if (
+            cur_events is not None
+            and "CHECK" in cur_ev_sql
+            and "CLAIMED" not in cur_ev_sql
+        ):
+            conn.execute(_job_events_table_sql("job_events_b2_new"))
+            ev_cols = "event_id,job_id,event_type,status,message,data_json,created_at"
+            conn.execute(
+                f"INSERT INTO job_events_b2_new({ev_cols}) SELECT {ev_cols} FROM job_events"
+            )
+            conn.execute("DROP TABLE job_events")
+            conn.execute("ALTER TABLE job_events_b2_new RENAME TO job_events")
         for statement in indexes:
             conn.execute(statement)
         conn.execute(
@@ -677,6 +794,18 @@ def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
             "ON jobs(status, created_at, job_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_runner_status "
+            "ON jobs(runner_id, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_lease "
+            "ON jobs(status, lease_expires_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_job_events_job_event "
+            "ON job_events(job_id, event_id)"
         )
         _create_mutation_report_schema(conn)
         violations = conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -815,13 +944,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_planning_approvals_history ON planning_approvals(plan_id,scenario_id,decided_at DESC)"
     )
     conn.execute(_jobs_table_sql())
-    conn.execute("""CREATE TABLE IF NOT EXISTS job_events (
-        event_id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
-        event_type TEXT NOT NULL CHECK(event_type IN ('QUEUED','RUNNING','PROGRESS','CANCELING','CANCELED','COMPLETED','FAILED','INFO','WARNING')),
-        status TEXT NOT NULL CHECK(status IN ('QUEUED','RUNNING','CANCELING','COMPLETED','FAILED','CANCELED')),
-        message TEXT NOT NULL, data_json TEXT NOT NULL, created_at TEXT NOT NULL,
-        FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
-    )""")
+    conn.execute(_job_events_table_sql())
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC, job_id DESC)"
     )
@@ -830,6 +953,12 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, created_at, job_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_runner_status ON jobs(runner_id, status)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(status, lease_expires_at)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_job_events_job_event ON job_events(job_id, event_id)"
@@ -1099,7 +1228,262 @@ class CloudRepository:
                     project_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES cloud_users(user_id) ON DELETE CASCADE,
                     name TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS cloud_pairing_codes (
+                    code_hash TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES cloud_projects(project_id) ON DELETE CASCADE,
+                    created_by_user_id TEXT NOT NULL, runner_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS cloud_runners (
+                    runner_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES cloud_projects(project_id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+                    contract_version TEXT NOT NULL, agent_version TEXT NOT NULL, platform TEXT NOT NULL,
+                    status TEXT NOT NULL, reconciliation_pending INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS ix_cloud_runners_project ON cloud_runners(project_id,status);
+                CREATE TABLE IF NOT EXISTS cloud_active_leases (
+                    job_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                    runner_id TEXT NOT NULL, lease_expires_at TEXT NOT NULL
+                );
             """)
+
+    def create_pairing_code(
+        self,
+        digest: str,
+        project_id: str,
+        user_id: str,
+        name: str,
+        created: str,
+        expires: str,
+        max_active: int = 5,
+    ) -> bool:
+        with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM cloud_pairing_codes WHERE expires_at<=? OR used_at IS NOT NULL",
+                (created,),
+            )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM cloud_pairing_codes WHERE project_id=? AND used_at IS NULL",
+                (project_id,),
+            ).fetchone()[0]
+            if count >= max_active:
+                return False
+            conn.execute(
+                "INSERT INTO cloud_pairing_codes VALUES(?,?,?,?,?,?,NULL)",
+                (digest, project_id, user_id, name, created, expires),
+            )
+            return True
+
+    def redeem_pairing_code(
+        self,
+        digest: str,
+        now: str,
+        runner_id: str,
+        token_digest: str,
+        agent_version: str,
+        platform: str,
+        max_project_runners: int = 5,
+        max_user_runners: int = 10,
+    ) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM cloud_pairing_codes WHERE code_hash=? AND used_at IS NULL AND expires_at>?",
+                (digest, now),
+            ).fetchone()
+            if row is None:
+                return None
+            proj_runners = conn.execute(
+                "SELECT COUNT(*) FROM cloud_runners WHERE project_id=? AND status='ACTIVE'",
+                (row["project_id"],),
+            ).fetchone()[0]
+            user_runners = conn.execute(
+                "SELECT COUNT(*) FROM cloud_runners WHERE user_id=? AND status='ACTIVE'",
+                (row["created_by_user_id"],),
+            ).fetchone()[0]
+            if proj_runners >= max_project_runners or user_runners >= max_user_runners:
+                raise RunnerPairingLimitError("Runner limit reached")
+            changed = conn.execute(
+                "UPDATE cloud_pairing_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL AND expires_at>?",
+                (now, digest, now),
+            ).rowcount
+            if changed != 1:
+                return None
+            project = conn.execute(
+                "SELECT config_json FROM cloud_projects WHERE project_id=?",
+                (row["project_id"],),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO cloud_runners VALUES(?,?,?,?,?,?,?,?, 'ACTIVE',0,?,?,NULL)",
+                (
+                    runner_id,
+                    row["project_id"],
+                    row["created_by_user_id"],
+                    row["runner_name"],
+                    token_digest,
+                    "1.0",
+                    agent_version,
+                    platform,
+                    now,
+                    now,
+                ),
+            )
+            result = dict(row)
+            result["config_json"] = project[0]
+            return result
+
+    def runner_by_token(self, digest: str) -> sqlite3.Row | None:
+        with self.db.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM cloud_runners WHERE token_hash=? AND status='ACTIVE' AND revoked_at IS NULL",
+                (digest,),
+            ).fetchone()
+
+    def is_runner_active(self, runner_id: str) -> bool:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM cloud_runners WHERE runner_id=? AND status='ACTIVE' AND revoked_at IS NULL",
+                (runner_id,),
+            ).fetchone()
+            return row is not None
+
+    def touch_runner_seen(self, runner_id: str, now: str) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE cloud_runners SET last_seen_at=? WHERE runner_id=? AND status='ACTIVE'",
+                (now, runner_id),
+            )
+
+    def runners_for_project(self, project_id: str) -> list[sqlite3.Row]:
+        with self.db.connection() as conn:
+            return list(
+                conn.execute(
+                    "SELECT runner_id,name,status,contract_version,agent_version,platform,created_at,last_seen_at,revoked_at FROM cloud_runners WHERE project_id=? ORDER BY created_at",
+                    (project_id,),
+                )
+            )
+
+    def revoke_runner(self, project_id: str, runner_id: str, now: str) -> bool:
+        with self.db.connection() as conn:
+            cur = conn.execute(
+                "UPDATE cloud_runners SET status='REVOKED',revoked_at=?,reconciliation_pending=1 WHERE project_id=? AND runner_id=? AND status='ACTIVE'",
+                (now, project_id, runner_id),
+            )
+            return cur.rowcount == 1
+
+    def clear_runner_reconciliation(self, runner_id: str) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE cloud_runners SET reconciliation_pending=0 WHERE runner_id=?",
+                (runner_id,),
+            )
+
+    def pending_reconciliations(self) -> dict[str, list[str]]:
+        """Return {project_id: [revoked_runner_ids...]} needing startup/lease reconciliation."""
+        with self.db.connection() as conn:
+            projects: dict[str, list[str]] = {}
+            for row in conn.execute(
+                "SELECT project_id, runner_id FROM cloud_runners WHERE status='REVOKED' AND reconciliation_pending=1"
+            ):
+                projects.setdefault(row["project_id"], []).append(row["runner_id"])
+            for row in conn.execute(
+                "SELECT DISTINCT project_id FROM cloud_active_leases"
+            ):
+                projects.setdefault(row["project_id"], [])
+            return projects
+
+    def revoked_runners_for_project(self, project_id: str) -> list[str]:
+        with self.db.connection() as conn:
+            return [
+                r["runner_id"]
+                for r in conn.execute(
+                    "SELECT runner_id FROM cloud_runners WHERE project_id=? AND status='REVOKED'",
+                    (project_id,),
+                )
+            ]
+
+    def active_lease_counts(
+        self, project_id: str, user_id: str, runner_id: str
+    ) -> tuple[int, int, int, int]:
+        with self.db.connection() as conn:
+            g = conn.execute("SELECT COUNT(*) FROM cloud_active_leases").fetchone()[0]
+            u = conn.execute(
+                "SELECT COUNT(*) FROM cloud_active_leases WHERE user_id=?",
+                (user_id,),
+            ).fetchone()[0]
+            p = conn.execute(
+                "SELECT COUNT(*) FROM cloud_active_leases WHERE project_id=?",
+                (project_id,),
+            ).fetchone()[0]
+            r = conn.execute(
+                "SELECT COUNT(*) FROM cloud_active_leases WHERE runner_id=?",
+                (runner_id,),
+            ).fetchone()[0]
+            return int(g), int(u), int(p), int(r)
+
+    def active_lease_projects(self) -> list[str]:
+        with self.db.connection() as conn:
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT project_id FROM cloud_active_leases"
+                )
+            ]
+
+    def add_active_lease(
+        self,
+        job_id: str,
+        project_id: str,
+        user_id: str,
+        runner_id: str,
+        lease_expires_at: str,
+    ) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO cloud_active_leases(job_id,project_id,user_id,runner_id,lease_expires_at) VALUES(?,?,?,?,?)",
+                (job_id, project_id, user_id, runner_id, lease_expires_at),
+            )
+
+    def update_active_lease(self, job_id: str, lease_expires_at: str) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE cloud_active_leases SET lease_expires_at=? WHERE job_id=?",
+                (lease_expires_at, job_id),
+            )
+
+    def remove_active_lease(self, job_id: str) -> None:
+        with self.db.connection() as conn:
+            conn.execute("DELETE FROM cloud_active_leases WHERE job_id=?", (job_id,))
+
+    def remove_active_leases_for_jobs(self, job_ids: list[str]) -> None:
+        if not job_ids:
+            return
+        with self.db.connection() as conn:
+            placeholders = ",".join("?" for _ in job_ids)
+            conn.execute(
+                f"DELETE FROM cloud_active_leases WHERE job_id IN ({placeholders})",
+                tuple(job_ids),
+            )
+
+    def sync_project_active_leases(
+        self, project_id: str, active_job_ids: set[str]
+    ) -> None:
+        with self.db.connection() as conn:
+            existing = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT job_id FROM cloud_active_leases WHERE project_id=?",
+                    (project_id,),
+                )
+            ]
+            stale = [jid for jid in existing if jid not in active_job_ids]
+            if stale:
+                placeholders = ",".join("?" for _ in stale)
+                conn.execute(
+                    f"DELETE FROM cloud_active_leases WHERE job_id IN ({placeholders})",
+                    tuple(stale),
+                )
 
     def create_user(
         self,
@@ -1148,13 +1532,52 @@ class CloudRepository:
             conn.execute("DELETE FROM cloud_sessions WHERE token_hash=?", (digest,))
 
     def create_project(
-        self, project_id: str, user_id: str, name: str, config_json: str, now: str
-    ) -> None:
+        self,
+        project_id: str,
+        user_id: str,
+        name: str,
+        config_json: str,
+        now: str,
+        *,
+        max_projects: int = 10,
+    ) -> bool:
         with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            count = conn.execute(
+                "SELECT COUNT(*) FROM cloud_projects WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            if count >= max_projects:
+                return False
             conn.execute(
                 "INSERT INTO cloud_projects VALUES (?, ?, ?, ?, ?, ?)",
                 (project_id, user_id, name, config_json, now, now),
             )
+            return True
+
+    def count_queued_user_jobs(self, user_id: str, data_root: Path) -> int:
+        """Count QUEUED/active jobs across all projects owned by user_id."""
+        total = 0
+        for row in self.projects(user_id):
+            db_path = data_root / "projects" / row["project_id"] / "history.sqlite"
+            if not db_path.is_file():
+                continue
+            mgr = DatabaseManager(db_path, read_only=True)
+            try:
+                with mgr.connection() as conn:
+                    has_jobs = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
+                    ).fetchone()
+                    if has_jobs:
+                        total += int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM jobs WHERE status IN ('QUEUED','CLAIMED','RUNNING','CANCELING')"
+                            ).fetchone()[0]
+                        )
+            except sqlite3.Error:
+                continue
+            finally:
+                mgr.close()
+        return total
 
     def projects(self, user_id: str) -> list[sqlite3.Row]:
         with self.db.connection() as conn:
@@ -1216,6 +1639,7 @@ class JobRepository:
     def _record(row: sqlite3.Row | None) -> JobRecord | None:
         if row is None:
             return None
+        keys = set(row.keys())
         return JobRecord(
             row["job_id"],
             row["job_type"],
@@ -1236,6 +1660,23 @@ class JobRepository:
             row["started_at"],
             row["finished_at"],
             row["updated_at"],
+            row["runner_id"] if "runner_id" in keys else None,
+            row["attempt_id"] if "attempt_id" in keys else None,
+            row["lease_expires_at"] if "lease_expires_at" in keys else None,
+            row["snapshot_sha256"] if "snapshot_sha256" in keys else None,
+            row["inputs_snapshot_json"] if "inputs_snapshot_json" in keys else None,
+            row["execution_target_origin"]
+            if "execution_target_origin" in keys
+            else None,
+            row["environment_snapshot_json"]
+            if "environment_snapshot_json" in keys
+            else None,
+            int(row["last_progress_seq"]) if "last_progress_seq" in keys else 0,
+            row["result_origin"] if "result_origin" in keys else None,
+            bool(row["outcome_uncertain"]) if "outcome_uncertain" in keys else False,
+            row["idempotency_key"] if "idempotency_key" in keys else None,
+            row["result_payload_sha256"] if "result_payload_sha256" in keys else None,
+            row["mutation_report_id"] if "mutation_report_id" in keys else None,
         )
 
     @staticmethod
@@ -1249,6 +1690,7 @@ class JobRepository:
     ) -> int:
         if event_type not in {
             "QUEUED",
+            "CLAIMED",
             "RUNNING",
             "PROGRESS",
             "CANCELING",
@@ -1277,6 +1719,8 @@ class JobRepository:
             )
         if event_type == "QUEUED" and row["status"] != "QUEUED":
             raise JobEventError("Queued event status mismatch")
+        if event_type == "CLAIMED" and row["status"] != "CLAIMED":
+            raise JobEventError("Claimed event status mismatch")
         if event_type == "RUNNING" and row["status"] != "RUNNING":
             raise JobEventError("Running event status mismatch")
         if event_type == "CANCELING" and row["status"] != "CANCELING":
@@ -1335,7 +1779,7 @@ class JobRepository:
     ) -> JobRecord:
         if (
             not isinstance(job_type, str)
-            or job_type not in JOB_TYPES
+            or job_type not in LOCAL_JOB_TYPES
             or not isinstance(payload, dict)
             or set(payload) - JOB_PAYLOAD_FIELDS[job_type]
         ):
@@ -2066,6 +2510,510 @@ class JobRepository:
             )
             return conn.execute("SELECT changes()").fetchone()[0]
 
+    def enqueue_runner_job(
+        self,
+        job_type: str,
+        payload: dict[str, Any],
+        safety_mode: str,
+        actor_session_id: str,
+        *,
+        snapshot_sha256: str,
+        inputs_snapshot_json: str,
+        execution_target_origin: str | None,
+        environment_snapshot_json: str | None,
+        max_active: int = 20,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        if job_type not in {
+            "suite_run",
+            "contextual_suite",
+            "manual_lab",
+            "mutation_campaign",
+        }:
+            raise JobPayloadError("Invalid runner job type")
+        if safety_mode not in {"READ_ONLY", "PERMIT_MUTATIONS"}:
+            raise JobPayloadError("Invalid safety mode")
+        if not re.fullmatch(r"[0-9a-f]{64}", snapshot_sha256):
+            raise JobPayloadError("Invalid snapshot digest")
+        if len(inputs_snapshot_json.encode("utf-8")) > RUNNER_SNAPSHOT_MAX:
+            raise JobPayloadError("Job snapshot exceeds size limit")
+        payload_json = self._json(payload, JOB_PAYLOAD_MAX, "job payload")
+        stamp = _job_timestamp(now)
+        try:
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                active = conn.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE status IN ('QUEUED','CLAIMED','RUNNING','CANCELING')"
+                ).fetchone()[0]
+                if active >= max_active:
+                    raise JobQueueFullError("Project job queue is full")
+                for _ in range(3):
+                    job_id = str(uuid.uuid4())
+                    try:
+                        conn.execute(
+                            """INSERT INTO jobs(
+                                job_id,job_type,status,payload_json,safety_mode,actor_session_id,
+                                snapshot_sha256,inputs_snapshot_json,execution_target_origin,
+                                environment_snapshot_json,created_at,updated_at
+                            ) VALUES(?,?,'QUEUED',?,?,?,?,?,?,?,?,?)""",
+                            (
+                                job_id,
+                                job_type,
+                                payload_json,
+                                safety_mode,
+                                actor_session_id,
+                                snapshot_sha256,
+                                inputs_snapshot_json,
+                                execution_target_origin,
+                                environment_snapshot_json,
+                                stamp,
+                                stamp,
+                            ),
+                        )
+                        break
+                    except sqlite3.IntegrityError:
+                        if conn.execute(
+                            "SELECT 1 FROM jobs WHERE job_id=?", (job_id,)
+                        ).fetchone():
+                            continue
+                        raise
+                else:
+                    raise JobPersistenceError("Could not allocate job ID")
+                self._event(conn, job_id, "QUEUED", "Job queued", now=stamp)
+                return self._record(
+                    conn.execute(
+                        "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                )
+        except JobError:
+            raise
+        except sqlite3.Error as exc:
+            raise JobPersistenceError("Could not enqueue runner job") from exc
+
+    def claim_next_runner_job(
+        self,
+        runner_id: str,
+        *,
+        lease_ttl_s: int = 60,
+        now: datetime | None = None,
+    ) -> JobRecord | None:
+        from datetime import timedelta
+
+        current = now or datetime.now(UTC)
+        stamp = _job_timestamp(current)
+        expires = _job_timestamp(current + timedelta(seconds=lease_ttl_s))
+        attempt_id = str(uuid.uuid4())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT job_id FROM jobs WHERE status='QUEUED' AND inputs_snapshot_json IS NOT NULL ORDER BY created_at, job_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            cur = conn.execute(
+                """UPDATE jobs SET
+                    status='CLAIMED',runner_id=?,attempt_id=?,lease_expires_at=?,
+                    last_progress_seq=0,started_at=?,updated_at=?
+                WHERE job_id=? AND status='QUEUED'""",
+                (runner_id, attempt_id, expires, stamp, stamp, row[0]),
+            )
+            if cur.rowcount != 1:
+                return None
+            self._event(
+                conn,
+                row[0],
+                "CLAIMED",
+                "Job claimed by local runner",
+                {"runner_id": runner_id, "attempt_id": attempt_id},
+                stamp,
+            )
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (row[0],)).fetchone()
+            )
+
+    def heartbeat_runner_job(
+        self,
+        job_id: str,
+        runner_id: str,
+        attempt_id: str,
+        *,
+        lease_ttl_s: int = 60,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        from datetime import timedelta
+
+        current = now or datetime.now(UTC)
+        stamp = _job_timestamp(current)
+        expires = _job_timestamp(current + timedelta(seconds=lease_ttl_s))
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if (
+                row["runner_id"] != runner_id
+                or row["attempt_id"] != attempt_id
+                or row["status"] not in {"CLAIMED", "RUNNING", "CANCELING"}
+                or not row["lease_expires_at"]
+                or row["lease_expires_at"] <= stamp
+            ):
+                raise JobStateConflictError("attempt_conflict")
+            new_status = "RUNNING" if row["status"] == "CLAIMED" else row["status"]
+            conn.execute(
+                "UPDATE jobs SET status=?,lease_expires_at=?,updated_at=? WHERE job_id=? AND attempt_id=?",
+                (new_status, expires, stamp, job_id, attempt_id),
+            )
+            if row["status"] == "CLAIMED":
+                self._event(conn, job_id, "RUNNING", "Job started", now=stamp)
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            )
+
+    def progress_runner_job(
+        self,
+        job_id: str,
+        runner_id: str,
+        attempt_id: str,
+        *,
+        seq: int,
+        current: int,
+        total: int | None,
+        stage: str,
+        message: str,
+        now: datetime | None = None,
+    ) -> tuple[JobRecord, bool]:
+        if (
+            type(seq) is not int
+            or seq < 1
+            or type(current) is not int
+            or current < 0
+            or (
+                total is not None
+                and (type(total) is not int or total < 0 or current > total)
+            )
+        ):
+            raise JobPayloadError("Invalid progress")
+        safe_msg = (
+            message.encode("utf-8")[:240].decode("utf-8", errors="ignore")
+            if isinstance(message, str)
+            else ""
+        )
+        stamp = _job_timestamp(now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if (
+                row["runner_id"] != runner_id
+                or row["attempt_id"] != attempt_id
+                or row["status"] not in {"CLAIMED", "RUNNING", "CANCELING"}
+                or not row["lease_expires_at"]
+                or row["lease_expires_at"] <= stamp
+            ):
+                raise JobStateConflictError("attempt_conflict")
+            was_claimed = row["status"] == "CLAIMED"
+            new_status = "RUNNING" if was_claimed else row["status"]
+            if seq <= int(row["last_progress_seq"]):
+                if was_claimed:
+                    conn.execute(
+                        "UPDATE jobs SET status='RUNNING',updated_at=? WHERE job_id=? AND status='CLAIMED'",
+                        (stamp, job_id),
+                    )
+                    self._event(conn, job_id, "RUNNING", "Job started", now=stamp)
+                return (
+                    self._record(
+                        conn.execute(
+                            "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+                        ).fetchone()
+                    ),
+                    False,
+                )
+            if current < int(row["progress_current"]):
+                raise JobPayloadError("Progress cannot decrease")
+            if was_claimed:
+                conn.execute(
+                    "UPDATE jobs SET status='RUNNING',updated_at=? WHERE job_id=? AND status='CLAIMED'",
+                    (stamp, job_id),
+                )
+                self._event(conn, job_id, "RUNNING", "Job started", now=stamp)
+            conn.execute(
+                """UPDATE jobs SET
+                    status=?,last_progress_seq=?,progress_current=?,progress_total=?,
+                    progress_message=?,updated_at=?
+                WHERE job_id=? AND attempt_id=?""",
+                (new_status, seq, current, total, safe_msg, stamp, job_id, attempt_id),
+            )
+            self._event(
+                conn,
+                job_id,
+                "PROGRESS",
+                safe_msg,
+                {"current": current, "total": total, "stage": stage[:64], "seq": seq},
+                stamp,
+            )
+            return (
+                self._record(
+                    conn.execute(
+                        "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                ),
+                True,
+            )
+
+    def submit_runner_result(
+        self,
+        job_id: str,
+        runner_id: str,
+        *,
+        attempt_id: str,
+        idempotency_key: str,
+        snapshot_sha256: str,
+        terminal_status: str,
+        error_code: str | None,
+        error_message: str | None,
+        result_summary: dict[str, Any],
+        result_payload_sha256: str,
+        run_result: RunResult | None = None,
+        mutation_data: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> tuple[JobRecord, bool]:
+        """Atomically persist run, mutation report, receipt, and terminal job state."""
+        if terminal_status not in TERMINAL_JOB_STATUSES:
+            raise JobPayloadError("Invalid terminal_status")
+        summary_json = self._json(result_summary, JOB_RESULT_MAX, "result summary")
+        stamp = _job_timestamp(now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if row["idempotency_key"] is not None:
+                if (
+                    row["runner_id"] == runner_id
+                    and row["attempt_id"] == attempt_id
+                    and row["idempotency_key"] == idempotency_key
+                    and row["snapshot_sha256"] == snapshot_sha256
+                    and row["result_payload_sha256"] == result_payload_sha256
+                ):
+                    return self._record(row), True
+                raise JobStateConflictError("attempt_conflict")
+            if (
+                row["runner_id"] != runner_id
+                or row["attempt_id"] != attempt_id
+                or row["snapshot_sha256"] != snapshot_sha256
+                or row["status"] not in {"CLAIMED", "RUNNING", "CANCELING"}
+                or not row["lease_expires_at"]
+                or row["lease_expires_at"] <= stamp
+            ):
+                raise JobStateConflictError("attempt_conflict")
+
+            if terminal_status == "COMPLETED":
+                if run_result is None:
+                    raise JobPayloadError("Completed job requires run evidence")
+                if row["job_type"] == "mutation_campaign" and mutation_data is None:
+                    raise JobPayloadError(
+                        "Completed mutation campaign requires mutation evidence"
+                    )
+
+            persisted_run_id: str | None = None
+            if run_result is not None:
+                RunRepository._insert_run_in_conn(
+                    conn,
+                    run_result,
+                    has_warnings=bool(run_result.has_warnings),
+                    allow_replace=False,
+                )
+                persisted_run_id = run_result.run_id
+
+            persisted_report_id: str | None = None
+            if mutation_data is not None:
+                if row["job_type"] != "mutation_campaign":
+                    raise JobPayloadError(
+                        "Mutation payload invalid for non-mutation job"
+                    )
+                report = mutation_data["report"]
+                report_id = mutation_data["report_id"]
+                _validate_mutation_report_shape(report)
+                report_json = self._json(report, 256 * 1024, "mutation report")
+                nav = validate_target_navigation(mutation_data.get("target_navigation"))
+                nav_json = (
+                    self._json(nav, 256 * 1024, "mutation target navigation")
+                    if nav is not None
+                    else None
+                )
+                conn.execute(
+                    "INSERT INTO mutation_reports(report_id,job_id,run_id,baseline_fingerprint,oracle_kill_score,complete,report_json,created_at,target_navigation_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        report_id,
+                        job_id,
+                        persisted_run_id,
+                        report["baseline_fingerprint"],
+                        report["oracle_kill_score"],
+                        int(report["complete"]),
+                        report_json,
+                        stamp,
+                        nav_json,
+                    ),
+                )
+                persisted_report_id = report_id
+
+            cancel_flag = (
+                1 if terminal_status == "CANCELED" else int(row["cancel_requested"])
+            )
+            cur = conn.execute(
+                """UPDATE jobs SET
+                    status=?,run_id=?,mutation_report_id=?,result_json=?,
+                    error_code=?,error_message=?,cancel_requested=?,
+                    result_origin='runner_reported',idempotency_key=?,
+                    result_payload_sha256=?,finished_at=?,updated_at=?
+                WHERE job_id=? AND attempt_id=? AND status IN ('CLAIMED','RUNNING','CANCELING') AND idempotency_key IS NULL""",
+                (
+                    terminal_status,
+                    persisted_run_id,
+                    persisted_report_id,
+                    summary_json,
+                    error_code,
+                    error_message,
+                    cancel_flag,
+                    idempotency_key,
+                    result_payload_sha256,
+                    stamp,
+                    stamp,
+                    job_id,
+                    attempt_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise JobStateConflictError("attempt_conflict")
+            self._event(
+                conn,
+                job_id,
+                terminal_status,
+                f"Job {terminal_status.lower()}",
+                {
+                    "runner_id": runner_id,
+                    "attempt_id": attempt_id,
+                    "result_origin": "runner_reported",
+                },
+                stamp,
+            )
+            return (
+                self._record(
+                    conn.execute(
+                        "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                ),
+                False,
+            )
+
+    def cancel_project_job(
+        self, job_id: str, *, now: datetime | None = None
+    ) -> JobRecord:
+        stamp = _job_timestamp(now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if row["status"] in {"CANCELING", "CANCELED"}:
+                return self._record(
+                    conn.execute(
+                        "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                )
+            if row["status"] not in {"QUEUED", "CLAIMED", "RUNNING"}:
+                raise JobStateConflictError("Job is already terminal")
+            target = "CANCELED" if row["status"] == "QUEUED" else "CANCELING"
+            conn.execute(
+                "UPDATE jobs SET status=?,cancel_requested=1,updated_at=?,finished_at=? WHERE job_id=?",
+                (target, stamp, stamp if target == "CANCELED" else None, job_id),
+            )
+            self._event(conn, job_id, target, "Job cancellation requested", now=stamp)
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            )
+
+    def reconcile_runner_leases(
+        self,
+        revoked_runner_ids: Sequence[str] | set[str] = (),
+        *,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Reap expired leases and fail/cancel jobs belonging to revoked runners."""
+        stamp = _job_timestamp(now)
+        revoked_set = {rid for rid in revoked_runner_ids if rid}
+        transitioned: list[str] = []
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = list(
+                conn.execute(
+                    "SELECT job_id, status, runner_id, lease_expires_at FROM jobs WHERE status IN ('CLAIMED','RUNNING','CANCELING') ORDER BY job_id"
+                )
+            )
+            for row in rows:
+                is_revoked = row["runner_id"] in revoked_set
+                is_expired = (
+                    row["lease_expires_at"] is not None
+                    and row["lease_expires_at"] <= stamp
+                )
+                if not is_revoked and not is_expired:
+                    continue
+                if row["status"] == "CANCELING":
+                    target = "CANCELED"
+                    err_code = (
+                        "runner_revoked_during_cancel"
+                        if is_revoked
+                        else "runner_disconnected_during_cancel"
+                    )
+                    err_msg = (
+                        "Runner revoked during cancellation"
+                        if is_revoked
+                        else "Runner lease expired during cancellation"
+                    )
+                    uncertain = 0
+                else:
+                    target = "FAILED"
+                    err_code = (
+                        "runner_revoked_outcome_unknown"
+                        if is_revoked
+                        else "runner_lease_expired_outcome_unknown"
+                    )
+                    err_msg = (
+                        "Runner revoked while job was active; outcome unknown"
+                        if is_revoked
+                        else "Runner lease expired; outcome unknown"
+                    )
+                    uncertain = 1
+                cur = conn.execute(
+                    """UPDATE jobs SET
+                        status=?,error_code=?,error_message=?,outcome_uncertain=?,
+                        finished_at=?,updated_at=?
+                    WHERE job_id=? AND status IN ('CLAIMED','RUNNING','CANCELING')""",
+                    (target, err_code, err_msg, uncertain, stamp, stamp, row["job_id"]),
+                )
+                if cur.rowcount == 1:
+                    self._event(conn, row["job_id"], target, err_msg, now=stamp)
+                    transitioned.append(row["job_id"])
+            return transitioned
+
+    def active_lease_job_ids(self) -> set[str]:
+        with self._connection() as conn:
+            return {
+                r[0]
+                for r in conn.execute(
+                    "SELECT job_id FROM jobs WHERE status IN ('CLAIMED','RUNNING','CANCELING')"
+                )
+            }
+
 
 def initialize_database(db_path: str | Path) -> None:
     """Create the configured SQLite database file and required schema when absent.
@@ -2135,16 +3083,14 @@ class RunRepository:
             with self.db_manager.connection() as conn:
                 initialize_schema(conn)
 
-    def save_run(self, run_result: RunResult, has_warnings: bool = False) -> str:
-        """Persist a RunResult, its cases, and assertion results atomically.
-
-        Args:
-            run_result: The aggregated test run execution result.
-            has_warnings: Whether the run produced non-fatal warnings.
-
-        Returns:
-            The persisted run_id string.
-        """
+    @staticmethod
+    def _insert_run_in_conn(
+        conn: sqlite3.Connection,
+        run_result: RunResult,
+        *,
+        has_warnings: bool = False,
+        allow_replace: bool = True,
+    ) -> str:
         started_at_str = (
             run_result.started_at.isoformat()
             if isinstance(run_result.started_at, datetime)
@@ -2155,133 +3101,144 @@ class RunRepository:
             if isinstance(run_result.finished_at, datetime)
             else str(run_result.finished_at)
         )
+        verb = "INSERT OR REPLACE" if allow_replace else "INSERT"
+        conn.execute(
+            f"""
+            {verb} INTO runs (
+                run_id, environment_name, started_at, finished_at,
+                duration_ms, total_tests, passed_tests, failed_tests,
+                error_tests, skipped_tests, has_warnings, source_fingerprints_json,
+                environment_fingerprint, selection_fingerprint
+                , timed_out
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_result.run_id,
+                run_result.environment_name,
+                started_at_str,
+                finished_at_str,
+                run_result.duration_ms,
+                run_result.total_tests,
+                run_result.passed_tests,
+                run_result.failed_tests,
+                run_result.error_tests,
+                run_result.skipped_tests,
+                1 if (has_warnings or run_result.has_warnings) else 0,
+                json.dumps(run_result.source_fingerprints)
+                if run_result.source_fingerprints is not None
+                else None,
+                run_result.environment_fingerprint,
+                run_result.selection_fingerprint,
+                None if run_result.timed_out is None else int(run_result.timed_out),
+            ),
+        )
 
-        with self.db_manager.connection() as conn:
-            conn.execute(
+        for case_order, case in enumerate(run_result.results):
+            cursor = conn.execute(
                 """
-                INSERT OR REPLACE INTO runs (
-                    run_id, environment_name, started_at, finished_at,
-                    duration_ms, total_tests, passed_tests, failed_tests,
-                    error_tests, skipped_tests, has_warnings, source_fingerprints_json,
-                    environment_fingerprint, selection_fingerprint
-                    , timed_out
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO case_results (
+                    run_id, case_order, test_name, module, tags_json,
+                    status, verified, method, url, status_code,
+                    elapsed_ms, request_headers_json, response_headers_json,
+                    extracted_variables_json, extraction_errors_json,
+                    error_message, skip_reason, row_index, response_body,
+                    correlation_id, dispatch_attempted, policy_blocked, source_ref,
+                    source_fingerprint, parameter_fingerprint
+                    , assertion_passed, assertion_evaluation_error
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
                 (
                     run_result.run_id,
-                    run_result.environment_name,
-                    started_at_str,
-                    finished_at_str,
-                    run_result.duration_ms,
-                    run_result.total_tests,
-                    run_result.passed_tests,
-                    run_result.failed_tests,
-                    run_result.error_tests,
-                    run_result.skipped_tests,
-                    1 if (has_warnings or run_result.has_warnings) else 0,
-                    json.dumps(run_result.source_fingerprints)
-                    if run_result.source_fingerprints is not None
-                    else None,
-                    run_result.environment_fingerprint,
-                    run_result.selection_fingerprint,
-                    None if run_result.timed_out is None else int(run_result.timed_out),
+                    case_order,
+                    case.test_name,
+                    case.module,
+                    json.dumps(list(case.tags)),
+                    (
+                        case.status.value
+                        if hasattr(case.status, "value")
+                        else str(case.status)
+                    ),
+                    1 if case.verified else 0,
+                    case.method,
+                    case.url,
+                    case.status_code,
+                    case.elapsed_ms,
+                    json.dumps(dict(case.request_headers)),
+                    json.dumps(dict(case.response_headers)),
+                    json.dumps(dict(case.extracted_variables)),
+                    json.dumps(list(case.extraction_errors)),
+                    case.error_message,
+                    case.skip_reason,
+                    case.row_index,
+                    getattr(case, "response_body", "") or "",
+                    getattr(case, "correlation_id", "") or "",
+                    (
+                        None
+                        if getattr(case, "dispatch_attempted", None) is None
+                        else (1 if case.dispatch_attempted else 0)
+                    ),
+                    (
+                        None
+                        if getattr(case, "policy_blocked", None) is None
+                        else (1 if case.policy_blocked else 0)
+                    ),
+                    case.source_ref,
+                    case.source_fingerprint,
+                    case.parameter_fingerprint,
+                    None
+                    if case.assertion_passed is None
+                    else int(case.assertion_passed),
+                    None
+                    if case.assertion_evaluation_error is None
+                    else int(case.assertion_evaluation_error),
                 ),
             )
+            case_id = cursor.lastrowid
 
-            for case_order, case in enumerate(run_result.results):
-                cursor = conn.execute(
+            for assertion_order, assertion in enumerate(case.assertion_results):
+                rule_type = assertion.get("rule_type") or assertion.get(
+                    "assertion_type", "unknown"
+                )
+                passed = 1 if assertion.get("passed") else 0
+                expected_json = json.dumps(assertion.get("expected"))
+                actual_json = json.dumps(assertion.get("actual"))
+                message = str(assertion.get("message", ""))
+                conn.execute(
                     """
-                    INSERT INTO case_results (
-                        run_id, case_order, test_name, module, tags_json,
-                        status, verified, method, url, status_code,
-                        elapsed_ms, request_headers_json, response_headers_json,
-                        extracted_variables_json, extraction_errors_json,
-                        error_message, skip_reason, row_index, response_body,
-                        correlation_id, dispatch_attempted, policy_blocked, source_ref,
-                        source_fingerprint, parameter_fingerprint
-                        , assertion_passed, assertion_evaluation_error
-                    ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                    )
+                    INSERT INTO assertion_results (
+                        case_result_id, assertion_order, rule_type,
+                        passed, expected_json, actual_json, message, evaluation_error
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        run_result.run_id,
-                        case_order,
-                        case.test_name,
-                        case.module,
-                        json.dumps(list(case.tags)),
-                        (
-                            case.status.value
-                            if hasattr(case.status, "value")
-                            else str(case.status)
-                        ),
-                        1 if case.verified else 0,
-                        case.method,
-                        case.url,
-                        case.status_code,
-                        case.elapsed_ms,
-                        json.dumps(dict(case.request_headers)),
-                        json.dumps(dict(case.response_headers)),
-                        json.dumps(dict(case.extracted_variables)),
-                        json.dumps(list(case.extraction_errors)),
-                        case.error_message,
-                        case.skip_reason,
-                        case.row_index,
-                        getattr(case, "response_body", "") or "",
-                        getattr(case, "correlation_id", "") or "",
-                        (
-                            None
-                            if getattr(case, "dispatch_attempted", None) is None
-                            else (1 if case.dispatch_attempted else 0)
-                        ),
-                        (
-                            None
-                            if getattr(case, "policy_blocked", None) is None
-                            else (1 if case.policy_blocked else 0)
-                        ),
-                        case.source_ref,
-                        case.source_fingerprint,
-                        case.parameter_fingerprint,
+                        case_id,
+                        assertion_order,
+                        rule_type,
+                        passed,
+                        expected_json,
+                        actual_json,
+                        message,
                         None
-                        if case.assertion_passed is None
-                        else int(case.assertion_passed),
-                        None
-                        if case.assertion_evaluation_error is None
-                        else int(case.assertion_evaluation_error),
+                        if assertion.get("evaluation_error") is None
+                        else int(assertion["evaluation_error"]),
                     ),
                 )
-                case_id = cursor.lastrowid
-
-                for assertion_order, assertion in enumerate(case.assertion_results):
-                    rule_type = assertion.get("rule_type") or assertion.get(
-                        "assertion_type", "unknown"
-                    )
-                    passed = 1 if assertion.get("passed") else 0
-                    expected_json = json.dumps(assertion.get("expected"))
-                    actual_json = json.dumps(assertion.get("actual"))
-                    message = str(assertion.get("message", ""))
-                    conn.execute(
-                        """
-                        INSERT INTO assertion_results (
-                            case_result_id, assertion_order, rule_type,
-                            passed, expected_json, actual_json, message, evaluation_error
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            case_id,
-                            assertion_order,
-                            rule_type,
-                            passed,
-                            expected_json,
-                            actual_json,
-                            message,
-                            None
-                            if assertion.get("evaluation_error") is None
-                            else int(assertion["evaluation_error"]),
-                        ),
-                    )
-
         return run_result.run_id
+
+    def save_run(self, run_result: RunResult, has_warnings: bool = False) -> str:
+        """Persist a RunResult, its cases, and assertion results atomically.
+
+        Args:
+            run_result: The aggregated test run execution result.
+            has_warnings: Whether the run produced non-fatal warnings.
+
+        Returns:
+            The persisted run_id string.
+        """
+        with self.db_manager.connection() as conn:
+            return self._insert_run_in_conn(conn, run_result, has_warnings=has_warnings)
 
     def get_run(
         self,

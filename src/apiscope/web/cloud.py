@@ -15,16 +15,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
+from apiscope.analysis.deep_advisor import load_config as load_advisor_config
 from apiscope.core.config import AppConfig
 from apiscope.core.exceptions import ConfigurationError
 from apiscope.data.connection import DatabaseManager
-from apiscope.data.repositories import CloudRepository, PlanningApprovalRepository
+from apiscope.data.repositories import (
+    CloudRepository,
+    JobNotFoundError,
+    JobRepository,
+    JobStateConflictError,
+    PlanningApprovalRepository,
+    RunnerPairingLimitError,
+    RunRepository,
+    initialize_database,
+)
 from apiscope.definitions.collection import parse_collection
+from apiscope.definitions.environment import parse_secret_reference
 from apiscope.generators.openapi_importer import load_openapi_spec
 from apiscope.generators.project_profile import (
     MAX_PROFILE_FILE_BYTES,
@@ -39,6 +50,7 @@ from apiscope.planning.approval_service import (
     StalePlanError,
 )
 from apiscope.planning.service import TestPlanningService
+from apiscope.web.analysis_api import create_analysis_router
 from apiscope.web.auth import (
     SESSION_COOKIE,
     hash_password,
@@ -46,6 +58,19 @@ from apiscope.web.auth import (
     token_hash,
     verify_password,
 )
+from apiscope.web.cloud_runner import (
+    CloudRunnerCoordinator,
+    ManualLabJobEnqueueRequest,
+    MutationJobEnqueueRequest,
+    RunnerClaimRequest,
+    RunnerHeartbeatRequest,
+    RunnerProgressRequest,
+    SuiteJobEnqueueRequest,
+    _valid_uuid,
+    parse_strict_json_bytes,
+    serialize_project_job,
+)
+from apiscope.web.manual_lab import _survivors_for_target
 from apiscope.web.security import (
     generate_session_csrf_token,
     resolve_csrf_secret,
@@ -64,6 +89,7 @@ from apiscope.web.suite_workspace import _safe_ref as safe_suite_ref
 _MAX_ENV_BYTES = 256 * 1024
 _MAX_BODY_DEFAULT = 2 * 1024 * 1024
 _MAX_BODY_SPEC = 6 * 1024 * 1024
+_MAX_BODY_RUNNER_CONTROL = 32 * 1024
 _CLOUD_FORBIDDEN_DIRS = {"plans"}
 _CLOUD_FORBIDDEN_FILES = {"profile.yaml", "profile.yml"}
 
@@ -120,6 +146,19 @@ class GenerationRequest(BaseModel):
     overwrite: StrictBool = False
 
 
+class PairingCodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: StrictStr = Field(min_length=1, max_length=100)
+
+
+class RunnerPairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    pairing_code: StrictStr = Field(min_length=36, max_length=128)
+    contract_version: StrictStr
+    agent_version: StrictStr = Field(min_length=1, max_length=64)
+    platform: StrictStr = Field(min_length=1, max_length=64)
+
+
 def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
@@ -159,6 +198,12 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         raise ConfigurationError("Cloud mode requires APISCOPE_CSRF_SECRET.")
     app = FastAPI(title="ApiScope Cloud Foundation")
     cloud_repo = CloudRepository(DatabaseManager(db_path))
+    coordinator = CloudRunnerCoordinator(
+        data_root=root,
+        cloud_repo=cloud_repo,
+        server_environment=config.environment,
+    )
+    coordinator.reconcile_startup()
     attempts: dict[str, list[float]] = {"register": [], "login": []}
 
     @app.exception_handler(RequestValidationError)
@@ -178,11 +223,13 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
     @app.middleware("http")
     async def security_headers_and_body_bounds(request: Request, call_next):
         if request.method in {"POST", "PUT", "PATCH"}:
-            max_bytes = (
-                _MAX_BODY_SPEC
-                if request.url.path.endswith("/specification")
-                else _MAX_BODY_DEFAULT
-            )
+            path = request.url.path
+            if path.endswith("/specification"):
+                max_bytes = _MAX_BODY_SPEC
+            elif path.startswith("/api/runners/") and not path.endswith("/result"):
+                max_bytes = _MAX_BODY_RUNNER_CONTROL
+            else:
+                max_bytes = _MAX_BODY_DEFAULT
             raw_len = request.headers.get("content-length")
             if raw_len is not None:
                 try:
@@ -216,7 +263,20 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                             "X-Content-Type-Options": "nosniff",
                         },
                     )
-            request._body = bytes(buf)
+            body_bytes = bytes(buf)
+            if path.startswith("/api/runners/") and body_bytes:
+                try:
+                    parse_strict_json_bytes(body_bytes)
+                except Exception:
+                    return JSONResponse(
+                        {"detail": {"code": "invalid_request"}},
+                        status_code=422,
+                        headers={
+                            "Cache-Control": "no-store",
+                            "X-Content-Type-Options": "nosniff",
+                        },
+                    )
+            request._body = body_bytes
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -442,11 +502,13 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         configuration = project_data(payload)
         project_id = str(uuid.uuid4())
         now = datetime.now(UTC).isoformat()
-        project_root = root / "projects" / project_id
-        project_root.mkdir(parents=True, exist_ok=False)
-        repo().create_project(
+        if not repo().create_project(
             project_id, user["user_id"], payload.name.strip(), configuration, now
-        )
+        ):
+            raise HTTPException(429, detail={"code": "project_limit_reached"})
+        project_root = root / "projects" / project_id
+        project_root.mkdir(parents=True, exist_ok=True)
+        initialize_database(project_root / "history.sqlite")
         return {
             "id": project_id,
             "name": payload.name.strip(),
@@ -608,11 +670,7 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
             if (
                 not key.strip()
                 or _has_control_chars(key)
-                or _has_control_chars(value)
-                or not value.startswith("secretref:")
-                or len(value) <= len("secretref:")
-                or len(value) > 240
-                or any(ch.isspace() for ch in value)
+                or parse_secret_reference(value) is None
             ):
                 raise HTTPException(422, detail={"code": "secret_reference_required"})
         path = workspace / "environments" / f"{name}.json"
@@ -991,6 +1049,367 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         project_id: str, payload: ProjectPlanDecision, request: Request
     ):
         return make_decision(project_id, payload, request, True)
+
+    @app.post("/api/projects/{project_id}/runners/pairing-codes", status_code=201)
+    def create_pairing_code(
+        project_id: str, payload: PairingCodeRequest, request: Request
+    ):
+        owned_root(project_id, request)
+        check_csrf(request)
+        name = payload.name.strip()
+        if not name or _has_control_chars(name):
+            raise HTTPException(422, detail={"code": "invalid_runner_name"})
+        now = datetime.now(UTC)
+        code = "agp_" + secrets.token_urlsafe(32)
+        expires = datetime.fromtimestamp(now.timestamp() + 600, UTC)
+        if not repo().create_pairing_code(
+            token_hash(code),
+            project_id,
+            request.state.user_id,
+            name,
+            now.isoformat(),
+            expires.isoformat(),
+        ):
+            raise HTTPException(409, detail={"code": "pairing_limit_reached"})
+        return {"pairing_code": code, "name": name, "expires_at": expires.isoformat()}
+
+    @app.get("/api/projects/{project_id}/runners")
+    def list_project_runners(project_id: str, request: Request):
+        owned_root(project_id, request)
+        return {"items": [dict(row) for row in repo().runners_for_project(project_id)]}
+
+    @app.post("/api/projects/{project_id}/runners/{runner_id}/revoke")
+    def revoke_project_runner(project_id: str, runner_id: str, request: Request):
+        owned_root(project_id, request)
+        check_csrf(request)
+        now = datetime.now(UTC).isoformat()
+        if not coordinator.revoke_runner(project_id, runner_id, now):
+            raise HTTPException(404, detail={"code": "runner_not_found"})
+        return {"runner_id": runner_id, "status": "REVOKED", "revoked_at": now}
+
+    @app.post("/api/runners/pair", status_code=201)
+    def pair_runner(payload: RunnerPairRequest, request: Request):
+        header_ver = request.headers.get("x-apiscope-contract")
+        if header_ver is not None and header_ver != "1.0":
+            raise HTTPException(426, detail={"code": "contract_version_unsupported"})
+        if payload.contract_version != "1.0":
+            raise HTTPException(426, detail={"code": "contract_version_unsupported"})
+        token = "asr_" + secrets.token_urlsafe(32)
+        runner_id = str(uuid.uuid4())
+        try:
+            row = repo().redeem_pairing_code(
+                token_hash(payload.pairing_code),
+                datetime.now(UTC).isoformat(),
+                runner_id,
+                token_hash(token),
+                payload.agent_version,
+                payload.platform,
+            )
+        except RunnerPairingLimitError:
+            raise HTTPException(409, detail={"code": "pairing_limit_reached"}) from None
+        if row is None:
+            raise HTTPException(401, detail={"code": "invalid_pairing_code"})
+        configuration = json.loads(row["config_json"])
+        return {
+            "runner_id": runner_id,
+            "project_id": row["project_id"],
+            "runner_token": token,
+            "contract_version": "1.0",
+            "target_mode": configuration["target_mode"],
+            "target_origin": configuration["target_origin"],
+            "poll_policy": {
+                "base_interval_s": 2,
+                "max_interval_s": 15,
+                "jitter_ratio": 0.2,
+            },
+            "heartbeat_interval_s": 15,
+            "lease_ttl_s": 60,
+        }
+
+    def authenticate_runner(request: Request):
+        if request.headers.get("x-apiscope-contract") != "1.0":
+            raise HTTPException(426, detail={"code": "contract_version_unsupported"})
+        auth = request.headers.get("authorization", "")
+        if not auth.startswith("Bearer "):
+            raise HTTPException(401, detail={"code": "runner_unauthorized"})
+        raw_token = auth[len("Bearer ") :]
+        if not raw_token:
+            raise HTTPException(401, detail={"code": "runner_unauthorized"})
+        digest = token_hash(raw_token)
+        runner = repo().runner_by_token(digest)
+        if runner is None or not hmac.compare_digest(runner["token_hash"], digest):
+            raise HTTPException(401, detail={"code": "runner_unauthorized"})
+        repo().touch_runner_seen(runner["runner_id"], datetime.now(UTC).isoformat())
+        return runner
+
+    @app.post("/api/runners/claim")
+    def claim_runner_job(payload: RunnerClaimRequest, request: Request):
+        _ = payload
+        runner = authenticate_runner(request)
+        return coordinator.claim_next_job(runner)
+
+    @app.post("/api/runners/jobs/{job_id}/heartbeat")
+    def heartbeat_runner_job(
+        job_id: str, payload: RunnerHeartbeatRequest, request: Request
+    ):
+        runner = authenticate_runner(request)
+        return coordinator.heartbeat_job(runner, job_id, payload)
+
+    @app.post("/api/runners/jobs/{job_id}/progress")
+    def progress_runner_job(
+        job_id: str, payload: RunnerProgressRequest, request: Request
+    ):
+        runner = authenticate_runner(request)
+        return coordinator.progress_job(runner, job_id, payload)
+
+    @app.post("/api/runners/jobs/{job_id}/result")
+    async def submit_runner_job_result(job_id: str, request: Request):
+        runner = authenticate_runner(request)
+        raw_body = await request.body()
+        return coordinator.submit_result(runner, job_id, raw_body)
+
+    def owned_project_and_root(project_id: str, request: Request) -> tuple[Any, Path]:
+        workspace = owned_root(project_id, request)
+        row = repo().project(project_id, request.state.user_id)
+        if row is None:
+            raise HTTPException(404, detail={"code": "not_found"})
+        return row, workspace
+
+    @app.post("/api/projects/{project_id}/jobs/suite", status_code=202)
+    def enqueue_project_suite_job(
+        project_id: str, payload: SuiteJobEnqueueRequest, request: Request
+    ):
+        row, workspace = owned_project_and_root(project_id, request)
+        check_csrf(request)
+        record = coordinator.enqueue_suite_or_contextual(
+            project_row=row,
+            workspace=workspace,
+            payload=payload,
+            load_plan_fn=load_owned_plan,
+            load_plan_meta_fn=_load_plan_meta,
+            input_fingerprints_fn=_input_fingerprints,
+        )
+        return {
+            "job_id": record.job_id,
+            "status": record.status,
+            "job_type": record.job_type,
+        }
+
+    @app.post("/api/projects/{project_id}/jobs/manual-lab", status_code=202)
+    def enqueue_project_manual_lab_job(
+        project_id: str, payload: ManualLabJobEnqueueRequest, request: Request
+    ):
+        row, workspace = owned_project_and_root(project_id, request)
+        check_csrf(request)
+        record = coordinator.enqueue_manual_lab(
+            project_row=row, workspace=workspace, payload=payload
+        )
+        return {
+            "job_id": record.job_id,
+            "status": record.status,
+            "job_type": record.job_type,
+        }
+
+    @app.post("/api/projects/{project_id}/jobs/mutation", status_code=202)
+    def enqueue_project_mutation_job(
+        project_id: str, payload: MutationJobEnqueueRequest, request: Request
+    ):
+        row, workspace = owned_project_and_root(project_id, request)
+        check_csrf(request)
+        record = coordinator.enqueue_mutation(
+            project_row=row, workspace=workspace, payload=payload
+        )
+        return {
+            "job_id": record.job_id,
+            "status": record.status,
+            "job_type": record.job_type,
+        }
+
+    @app.get("/api/projects/{project_id}/jobs")
+    def list_project_jobs(
+        project_id: str,
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=50),
+    ):
+        workspace = owned_root(project_id, request)
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            return {"items": [], "truncated": False}
+        coordinator.reconcile_project(project_id)
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            records = JobRepository(mgr, initialize=False).list_jobs(limit=limit + 1)
+        finally:
+            mgr.close()
+        truncated = len(records) > limit
+        return {
+            "items": [serialize_project_job(rec) for rec in records[:limit]],
+            "truncated": truncated,
+        }
+
+    @app.get("/api/projects/{project_id}/jobs/{job_id}")
+    def get_project_job(project_id: str, job_id: str, request: Request):
+        workspace = owned_root(project_id, request)
+        if not _valid_uuid(job_id):
+            raise HTTPException(404, detail={"code": "not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "not_found"})
+        coordinator.reconcile_project(project_id)
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            record = JobRepository(mgr, initialize=False).get_job(job_id)
+        finally:
+            mgr.close()
+        if record is None:
+            raise HTTPException(404, detail={"code": "not_found"})
+        return serialize_project_job(record)
+
+    @app.post("/api/projects/{project_id}/jobs/{job_id}/cancel")
+    def cancel_project_job(project_id: str, job_id: str, request: Request):
+        workspace = owned_root(project_id, request)
+        check_csrf(request)
+        if not _valid_uuid(job_id):
+            raise HTTPException(404, detail={"code": "not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "not_found"})
+        coordinator.reconcile_project(project_id)
+        with file_lock(workspace):
+            mgr = DatabaseManager(db_file)
+            try:
+                record = JobRepository(mgr).cancel_project_job(job_id)
+            except JobNotFoundError:
+                raise HTTPException(404, detail={"code": "not_found"}) from None
+            except JobStateConflictError:
+                raise HTTPException(
+                    409, detail={"code": "job_not_cancelable"}
+                ) from None
+            finally:
+                mgr.close()
+            if record.status == "CANCELED":
+                repo().remove_active_lease(job_id)
+        return {"job_id": record.job_id, "status": record.status}
+
+    @app.get("/api/projects/{project_id}/mutation-reports/{report_id}")
+    def get_project_mutation_report(project_id: str, report_id: str, request: Request):
+        workspace = owned_root(project_id, request)
+        if not _valid_uuid(report_id):
+            raise HTTPException(404, detail={"code": "report_not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "report_not_found"})
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            record = JobRepository(mgr, initialize=False).get_mutation_report(report_id)
+        except Exception:
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        finally:
+            mgr.close()
+        if record is None:
+            raise HTTPException(404, detail={"code": "report_not_found"})
+        report = dict(record.report)
+        report["run_id"] = record.run_id
+        report["target_navigation"] = (
+            [
+                {k: v for k, v in item.items() if k != "source_fingerprint"}
+                for item in (record.target_navigation or [])
+            ]
+            if record.target_navigation is not None
+            else None
+        )
+        return report
+
+    @app.get(
+        "/api/projects/{project_id}/mutation-reports/{report_id}/targets/{target_id}"
+    )
+    def get_project_mutation_target(
+        project_id: str, report_id: str, target_id: str, request: Request
+    ):
+        workspace = owned_root(project_id, request)
+        if not _valid_uuid(report_id) or not re.fullmatch(r"[a-f0-9]{16}", target_id):
+            raise HTTPException(404, detail={"code": "target_not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "target_not_found"})
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            record = JobRepository(mgr, initialize=False).get_mutation_report(report_id)
+            if record is None:
+                raise HTTPException(404, detail={"code": "target_not_found"})
+            item = next(
+                (
+                    entry
+                    for entry in (record.target_navigation or [])
+                    if entry["target_id"] == target_id
+                ),
+                None,
+            )
+            if item is None:
+                raise HTTPException(404, detail={"code": "target_not_found"})
+            safe_item = {k: v for k, v in item.items() if k != "source_fingerprint"}
+            if not record.run_id:
+                return {
+                    "target": safe_item,
+                    "source_state": "no_provenance",
+                    "case_index": None,
+                    "navigation": None,
+                    "surviving_categories": _survivors_for_target(
+                        record.report, target_id
+                    ),
+                }
+            run = RunRepository(mgr, initialize=False).get_run(record.run_id)
+        finally:
+            mgr.close()
+        if run is None:
+            return {
+                "target": safe_item,
+                "source_state": "no_provenance",
+                "case_index": None,
+                "navigation": None,
+            }
+        indices = [
+            idx
+            for idx, case in enumerate(run.results)
+            if case.test_name == item["test_name"]
+            and case.module == item["module"]
+            and case.row_index == item["row_index"]
+            and case.source_ref == item.get("source_ref")
+            and case.source_fingerprint == item.get("source_fingerprint")
+        ]
+        if len(indices) != 1:
+            return {
+                "target": safe_item,
+                "source_state": "ambiguous" if indices else "no_provenance",
+                "case_index": None,
+                "navigation": None,
+            }
+        case_index = indices[0]
+        return {
+            "target": safe_item,
+            "source_state": "available" if item.get("source_ref") else "no_provenance",
+            "case_index": case_index,
+            "navigation": {
+                "run_id": record.run_id,
+                "case_index": case_index,
+                "row_index": item["row_index"],
+            },
+        }
+
+    def _resolve_project_analysis_context(request: Request) -> tuple[Path, Path]:
+        project_id = request.path_params.get("project_id", "")
+        workspace = owned_root(project_id, request)
+        return workspace, workspace / "history.sqlite"
+
+    app.include_router(
+        create_analysis_router(
+            config,
+            load_advisor_config(),
+            api_prefix="/api/projects/{project_id}",
+            resolve_context=_resolve_project_analysis_context,
+            on_post=check_csrf,
+        )
+    )
 
     @app.get("/healthz")
     def health():
