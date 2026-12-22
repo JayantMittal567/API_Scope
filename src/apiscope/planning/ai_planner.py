@@ -223,7 +223,12 @@ class GeminiTestPlanner:
             usage.prompt_tokens += estimated_prompt_tokens
             est_completion = _estimate_tokens(raw_response)
             usage.completion_tokens += est_completion
-            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+            observed_total = getattr(provider, "last_total_tokens", None)
+            usage.total_tokens = (
+                observed_total
+                if type(observed_total) is int and observed_total >= 0
+                else (usage.prompt_tokens + usage.completion_tokens)
+            )
             usage.status = "COMPLETED"
         except ConfigurationError as exc:
             usage.status = "UNAVAILABLE (Config error)"

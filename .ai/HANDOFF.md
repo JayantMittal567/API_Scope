@@ -1,3 +1,13 @@
+# Phase 4B B2.2 Independent Audit & Directed Corrections (B22-F01–F04) — Complete 2026-12-22
+
+- **Branch & HEAD:** `feat/v1-projects-local-runner` at `f8e538b7d47a3d08ae0398c5757b7b4af6ec66c8` (all cumulative B2.2 changes preserved unstaged).
+- **Fixed Findings:**
+  - **B22-F01 (`src/apiscope/web/cloud_public.py`):** Added `_PublicRequestExecutor` and `_PublicPolicyTransport` enforcing read-only method, exact-origin, zero-query/fragment/userinfo, empty-body, allowlisted header (`no Cookie`/`Authorization`), no-cookie, `trust_env=False`, and `follow_redirects=False` controls at the actual dispatch boundary across `isolated_copy()` clones as well. Local runner redirect behavior untouched.
+  - **B22-F02 (`src/apiscope/data/repositories.py`, `src/apiscope/web/cloud_public.py`, `src/apiscope/web/cloud_runner.py`):** Enforced non-expired `lease_expires_at` checks in `heartbeat_public_job`, `progress_public_job`, and `complete_public_job`; rejected `COMPLETED` during active cancellation (`CANCELING`/`cancel_requested`) and `COMPLETED` without persisted `RunResult`; added `reconcile_public_leases` into project/worker reconciliation; aborted execution immediately on heartbeat/progress lease loss without leaving orphaned `cloud_active_leases`.
+  - **B22-F03 (`src/apiscope/web/cloud_public.py`):** Supported safe resolution of `{{base_url}}` (and empty `body: {}` serialized by `TestPlanCompiler`/`dump_tests_to_yaml`) against the frozen authorized origin; rejected unsupported template variables, authority/query injection, `proposed` tests, mixed unsupported methods, and empty selections explicitly (`422 public_request_unsupported`).
+  - **B22-F04 (`src/apiscope/generators/ai_generator.py`, `src/apiscope/planning/service.py`, `src/apiscope/planning/ai_planner.py`, `src/apiscope/web/cloud.py`):** Reconciled `shared_budget()` accounting via `LLMConfig.reserve_primary_budget` so cloud dispatches reserve once through non-primary admission without double-charging or bypassing limits; added `llm_config` parameter to `TestPlanningService.plan_tests` and per-request `PlanningCache` directories; added rollback of tenant rolling slots on global rejection and exception-safe `finally:` settlement with observed token counts/cached non-dispatch.
+- **Verification & Archive:** See final consolidated B2.2 gate (`130 passed`), targeted unit checks, Ruff/format/compileall/diff checks, and cumulative review archive in `.ai/REPORT.md` and final completion report.
+
 # Phase 4B Final B1/B2 Audit Corrections (B-01–B-04) — Complete 2026-12-22
 
 - **Branch & HEAD:** `feat/v1-projects-local-runner` at `397fceedf13c34b1cb40bff2d38ae89830bbd9a8` (all changes unstaged).
@@ -584,3 +594,32 @@ Review baseline and HEAD are 9a659ec7d18547b95f03721097663d7e2315269d on feat/st
 - Startup freezes advisor config and enforces frozen admission limits on the shared coordinator (`advisor_budget.py`, `deep_advisor.py`). Rolling 60-second entries fold expired settled usage into daily totals, cancel independently, reject mixed text/tool candidate parts and `QuotaFailure` daily quota violations, clamp non-finite/never-shorten `Retry-After`/`RetryInfo` delays, and enforce a single half-open recovery probe after cooldown expiry while preserving immediate `advisor_busy` duplicate fallback.
 - Advisor projection supplies bounded allowlisted diagnostics for all eight questions (failure subtypes, comparison validity/latency, coverage rates, quality-gate criteria, mutation counts) within the 6,144-byte combined prompt bound; `E0` resolves failure navigation; usage validation rejects negative/boolean/inconsistent token fields and records `calls_made=1` on attempted dispatch including failed/invalid responses; unsafe URL schemes, DEL, and lone surrogates are rejected; cache keys bind local selected-context identities without transmitting them; exception-safe cleanup releases slots, `_inflight`, and probe state.
 - A6 `next_actions` in `assistant_service.py` now downgrades `confidence` when attached comparison, coverage (`coverage_status="assessed"|"partial"`), mutation, or required quality-gate evidence is incompatible, invalid, incomplete, or `INCONCLUSIVE`, while preserving `"complete"` on genuinely complete runs. Residual A7/API gate: 24 passed; scoped Ruff check/format passed (no full suite rerun per task scope). Final cumulative archive: `E:\APIScope\ApiScope-Phase-A7-AGY-Final-Review.zip`.
+
+## Current B2.2 continuation (partial; 2026-12-22)
+
+- Actual checkpoint: `feat/v1-projects-local-runner` at `f8e538b7d47a3d08ae0398c5757b7b4af6ec66c8`; worktree began clean and is now modified by the project detail/event API additions.
+- Added project-owned `GET /runs/{run_id}` with read-only history access and 10,000-case ceiling, and polling `GET /jobs/{job_id}/events` with cursor pagination (limit 1–500) and truthful `history_incomplete` indicator.
+- Focused check: `tests/integration/test_cloud_runner_b2.py` — 14 passed; scoped Ruff check passed. The route additions do not complete B2.2.
+- Remaining B2.2 scope: project case-definition and mutation target list routes; cloud AI opt-in generation/planning with startup-frozen configuration and bounded isolated accounting; public execution (must stay disabled until safe connection-time IP pinning exists); directed B2.2 tests, consolidated gate, contract/report updates, and cumulative review archive.
+
+## B2.2 recovery continuation (partial; 2026-12-22)
+
+- Preserved HEAD `f8e538b7d47a3d08ae0398c5757b7b4af6ec66c8` and the existing uncommitted project detail/event routes.
+- Added project case-definition resolution and mutation-target listing. Added `ai_opt_in` to project suite generation and plan creation, startup-captured server Gemini configuration, deterministic fallback/status reporting, proposed suite governance via `AiGeneratorService`, and shared budget reservations for generation.
+- Consolidated existing cloud/B1/B2 regression gate: **107 passed**. Scoped Ruff, format, compileall, and diff checks passed for the backend change.
+- Remaining blockers/unfinished requirements: AI calls still hold the workspace lock; new AI paths lack mocked-provider/isolation/reservation cleanup tests and per-user/project-specific budget limits. Public execution remains disabled because no connection-time IP-pinned HTTPS transport is implemented. No final archive or B2.2 acceptance claim.
+
+## B2.2 resumed implementation (partial; 2026-12-22)
+
+- C1: project run detail returns original source fingerprints; case-definition and mutation-target list routes are implemented. Directed actual runner integration checks exercise all four detail/navigation APIs while preserving the existing four runner job workflows.
+- C2: generation/planning model calls run outside workspace locks over bounded temporary input snapshots, with specification/profile fingerprints revalidated before writes. Shared `AdvisorBudget` and process-local caps (10/user/minute, 4/project/minute) are applied. Mocked-provider tests cover proposed generation, planning integration/approval, and missing-key deterministic fallback.
+- C3: added unit-tested `PinnedPublicTransport`: connection-time DNS validation of every answer, literal-IP dialing, exact-origin restriction, proxy environment disabled, standard TLS verification. It is not wired into public job execution.
+- Consolidated focused cloud/B1/B2/analysis gate plus transport tests: **116 passed**. Scoped Ruff check/format passed; compileall and final diff checks remain.
+- B2.2 remains incomplete: no server-admin origin authorization binding or separate bounded public worker with cancellation/recovery/atomic persistence; public execution remains disabled. AI failure/isolation/cleanup coverage is incomplete. No final archive or acceptance claim.
+
+## B2.2 C3 final worktree continuation (2026-12-22)
+
+- Retained AGY's schema migration and repository lifecycle work (`execution_mode`, separate public claims, atomic public result completion, lease reconciliation), `cloud_public.py` worker/authorization/snapshot implementation and existing pinned transport. Integrated them into `cloud.py` with startup/shutdown lifecycle, server-admin exact-origin bind/revoke routes, job wakeups and revocation cancellation.
+- Tightened public enqueue validation and evidence projection; verified no request bodies/auth/credential headers/query params/mixed origins or mutations enter public execution. Public mode remains off by default.
+- Directed consolidated gate (cloud runner/foundation, A5–A7 analysis, jobs, repository, pinned transport/public unit tests): **125 passed**. Ruff check/format, compileall and `git diff --check` passed.
+- Public execution uses a mocked target only in verification. Azure OS egress enforcement/activation remains B3. No commits or pushes.

@@ -537,6 +537,7 @@ def test_cloud_non_destructive_suite_generation(tmp_path, monkeypatch):
     )
     assert first.status_code == 201
     h1 = first.json()["suite_hash"]
+    assert first.json()["ai_status"] == "deterministic"
 
     # User adds a custom handwritten regression test to generated.yaml.
     custom = client.put(
@@ -567,8 +568,6 @@ def test_cloud_non_destructive_suite_generation(tmp_path, monkeypatch):
         f"/api/projects/{project_id}/suites/detail?suite_path=suites/generated.yaml"
     )
     assert any(t["name"] == "User Keep Me" for t in detail.json()["tests"])
-
-    # Stale expected hash returns 409; matching hash + overwrite=True atomically replaces.
     stale = client.post(
         f"/api/projects/{project_id}/suites/generate",
         json={"overwrite": True, "expected_suite_hash": h1},
@@ -582,6 +581,151 @@ def test_cloud_non_destructive_suite_generation(tmp_path, monkeypatch):
     )
     assert replaced.status_code == 201
     assert replaced.json()["suite_hash"] != h_user
+
+
+def test_cloud_ai_opt_in_without_server_key_falls_back_deterministically(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    client, csrf, project_id = _authed_project(tmp_path, monkeypatch)
+    headers = {"X-CSRF-Token": csrf}
+    spec = "openapi: 3.0.0\ninfo: {title: Gen, version: '1'}\npaths:\n  /items:\n    get:\n      responses:\n        '200': {description: ok}\n"
+    assert (
+        client.put(
+            f"/api/projects/{project_id}/specification",
+            json={"content": spec},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    generated = client.post(
+        f"/api/projects/{project_id}/suites/generate",
+        json={"ai_opt_in": True},
+        headers=headers,
+    )
+    assert generated.status_code == 201
+    assert generated.json()["ai_status"] == "unavailable"
+    planned = client.post(
+        f"/api/projects/{project_id}/plans", json={"ai_opt_in": True}, headers=headers
+    )
+    assert planned.status_code == 200
+    assert planned.json()["ai_status"] == "unavailable"
+
+
+def test_cloud_ai_opt_in_uses_mocked_provider_and_keeps_tests_proposed(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "server-test-key-never-returned")
+    monkeypatch.setenv("APISCOPE_LLM_PROVIDER", "gemini")
+    from apiscope.generators import ai_generator
+
+    calls = []
+
+    class MockProvider:
+        def __init__(self, config):
+            assert config.api_key == "server-test-key-never-returned"
+
+        def generate_yaml(self, system_prompt, user_prompt):
+            calls.append((system_prompt, user_prompt))
+            return (
+                "name: Proposed health check\nmodule: commerce\n"
+                "tests:\n  - name: Proposed health check\n"
+                "    request: {method: GET, url: /health}\n"
+                "    assertions: [{type: status, equals: 200}]\n"
+            )
+
+    monkeypatch.setattr(ai_generator, "LiveHttpLLMProvider", MockProvider)
+    client, csrf, project_id = _authed_project(tmp_path, monkeypatch)
+    headers = {"X-CSRF-Token": csrf}
+    assert (
+        client.put(
+            f"/api/projects/{project_id}/specification",
+            json={
+                "content": "openapi: 3.0.0\ninfo: {title: Test, version: '1'}\npaths:\n  /health:\n    get:\n      responses:\n        '200': {description: ok}\n"
+            },
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            f"/api/projects/{project_id}/profile",
+            json={
+                "content": "project_name: Test\ndomain: commerce\nnotes: [role aware]\n"
+            },
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    generated = client.post(
+        f"/api/projects/{project_id}/suites/generate",
+        json={"ai_opt_in": True},
+        headers=headers,
+    )
+    assert generated.status_code == 201
+    assert generated.json()["ai_status"] == "enabled"
+    detail = client.get(
+        f"/api/projects/{project_id}/suites/detail?suite_path=suites/generated.yaml"
+    ).json()
+    assert detail["tests"][0]["status"] == "proposed"
+    assert detail["tests"][0]["source"] == "ai-generated"
+    assert calls
+    assert "server-test-key-never-returned" not in generated.text
+
+
+def test_cloud_ai_plan_uses_mocked_gemini_and_remains_approvable(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "server-plan-key")
+    monkeypatch.setenv("APISCOPE_LLM_API_KEY", "server-plan-key")
+    from apiscope.core import advisor_budget
+    from apiscope.planning import service as planning_service
+    from apiscope.planning.models import AIUsageRecord
+
+    monkeypatch.setattr(advisor_budget, "_shared", None)
+
+    calls = []
+
+    class MockPlanner:
+        def __init__(self, **kwargs):
+            calls.append(kwargs["config"].api_key)
+
+        def plan_project_scenarios(self, **_kwargs):
+            usage = AIUsageRecord()
+            usage.status = "COMPLETED"
+            return [], usage
+
+    monkeypatch.setattr(planning_service, "GeminiTestPlanner", MockPlanner)
+    client, csrf, project_id = _authed_project(tmp_path, monkeypatch)
+    headers = {"X-CSRF-Token": csrf}
+    spec = (
+        "openapi: 3.0.0\ninfo: {title: Plan, version: '1'}\npaths:\n"
+        "  /health:\n    get:\n      responses:\n        '200': {description: ok}\n"
+    )
+    assert (
+        client.put(
+            f"/api/projects/{project_id}/specification",
+            json={"content": spec},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    plan = client.post(
+        f"/api/projects/{project_id}/plans", json={"ai_opt_in": True}, headers=headers
+    )
+    assert plan.status_code == 200
+    assert plan.json()["ai_status"] == "enabled", plan.json().get("ai_usage")
+    assert calls == ["server-plan-key"]
+    first = plan.json()["scenarios"][0]
+    approved = client.post(
+        f"/api/projects/{project_id}/plans/approve",
+        json={
+            "plan_id": plan.json()["plan_id"],
+            "expected_plan_hash": plan.json()["plan_hash"],
+            "scenario_ids": [first["scenario_id"]],
+        },
+        headers=headers,
+    )
+    assert approved.status_code == 200
 
 
 def test_cloud_sanitized_validation_errors_and_no_store_headers(tmp_path, monkeypatch):
@@ -1041,3 +1185,210 @@ def test_cloud_malformed_target_origin_and_csrf_origin_return_422_and_403(
     )
     assert bad_logout_origin.status_code == 403
     assert client.get("/api/auth/me").status_code == 200
+
+
+def test_b22_f04_ai_single_accounting_frozen_config_failures_and_stale_inputs(
+    tmp_path, monkeypatch
+):
+    import httpx
+
+    from apiscope.core import advisor_budget
+    from apiscope.generators import ai_generator
+
+    monkeypatch.setattr(advisor_budget, "_shared", None)
+    monkeypatch.setenv("GEMINI_API_KEY", "startup-frozen-gemini-key")
+    monkeypatch.setenv("APISCOPE_LLM_API_KEY", "startup-frozen-gemini-key")
+    monkeypatch.delenv("APISCOPE_LLM_PROVIDER", raising=False)
+
+    provider_requests: list[tuple[str, str]] = []
+    mode = {"behavior": "plan_valid"}
+    RealProvider = ai_generator.LiveHttpLLMProvider
+
+    class TransportBoundProvider(RealProvider):
+        def __init__(self, config, client=None, **_kwargs):
+            def handler(request: httpx.Request) -> httpx.Response:
+                provider_requests.append(
+                    (request.headers.get("x-goog-api-key", ""), str(request.url))
+                )
+                b = mode["behavior"]
+                if b == "http_500":
+                    return httpx.Response(500, json={"error": "upstream"})
+                if b == "malformed":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "candidates": [
+                                {
+                                    "content": {
+                                        "parts": [{"text": "not { valid yaml or json"}]
+                                    }
+                                }
+                            ],
+                            "usageMetadata": {"totalTokenCount": 400},
+                        },
+                    )
+                if b == "suite_valid":
+                    yaml_body = (
+                        "name: AI Health\nmodule: core\ntests:\n"
+                        "  - name: AI get health\n    module: core\n"
+                        "    request: {method: GET, url: '{{base_url}}/health'}\n"
+                        "    assertions: [{type: status, equals: 200}]\n"
+                    )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "candidates": [
+                                {"content": {"parts": [{"text": yaml_body}]}}
+                            ],
+                            "usageMetadata": {"totalTokenCount": 550},
+                        },
+                    )
+                scenarios_json = (
+                    '{"scenarios":[{"title":"Health workflow","category":"positive",'
+                    '"priority":"P1","target_endpoints":["GET /health"],'
+                    '"steps":[{"step_number":1,"method":"GET","path":"/health"}]}]}'
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {"content": {"parts": [{"text": scenarios_json}]}}
+                        ],
+                        "usageMetadata": {"totalTokenCount": 420},
+                    },
+                )
+
+            super().__init__(
+                config, client=client, transport=httpx.MockTransport(handler)
+            )
+
+    monkeypatch.setattr(ai_generator, "LiveHttpLLMProvider", TransportBoundProvider)
+    monkeypatch.setattr(
+        "apiscope.planning.ai_planner.LiveHttpLLMProvider", TransportBoundProvider
+    )
+
+    client, csrf, project_id = _authed_project(tmp_path, monkeypatch)
+    headers = {"X-CSRF-Token": csrf}
+
+    # Mutate environment AFTER startup: cloud planning/generation must still use startup-frozen config.
+    monkeypatch.setenv("GEMINI_API_KEY", "mutated-later-key")
+    monkeypatch.setenv("APISCOPE_LLM_API_KEY", "mutated-later-key")
+    monkeypatch.setenv("APISCOPE_LLM_PROVIDER", "openai")
+
+    spec = (
+        "openapi: 3.0.0\ninfo: {title: AuditSpec, version: '1'}\n"
+        "paths:\n  /health:\n    get:\n      responses:\n        '200': {description: ok}\n"
+    )
+    assert (
+        client.put(
+            f"/api/projects/{project_id}/specification",
+            json={"content": spec},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            f"/api/projects/{project_id}/profile",
+            json={"content": "project_name: Audit\ndomain: core\nnotes: [test]\n"},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    budget = advisor_budget.shared_budget()
+    budget.configure(
+        rpm=10, rpd=100, tpm=100_000, tpd=100_000, reserve_pct=0, max_concurrent=2
+    )
+
+    # 1. Single accounting per provider dispatch & frozen startup key used
+    ok_plan = client.post(
+        f"/api/projects/{project_id}/plans", json={"ai_opt_in": True}, headers=headers
+    )
+    assert ok_plan.status_code == 200
+    assert ok_plan.json()["ai_status"] == "enabled"
+    assert len(provider_requests) == 1
+    assert provider_requests[0][0] == "startup-frozen-gemini-key"
+    assert "generativelanguage.googleapis.com" in provider_requests[0][1]
+    # Reconciled: exactly 1 entry in shared_budget (no duplicate primary=True charge), _active settled to 0
+    assert len(budget._entries) == 1
+    assert budget._entries[0].tokens == 420
+    assert budget._active == 0
+
+    # 2. Malformed output falls back cleanly and releases active slot
+    mode["behavior"] = "malformed"
+    bad_plan = client.post(
+        f"/api/projects/{project_id}/plans", json={"ai_opt_in": True}, headers=headers
+    )
+    assert bad_plan.status_code == 200
+    assert bad_plan.json()["ai_status"] == "provider_or_output_error"
+    assert budget._active == 0
+
+    # 3. Provider HTTP 500 on suite generation falls back cleanly and settles active slot
+    mode["behavior"] = "http_500"
+    err_suite = client.post(
+        f"/api/projects/{project_id}/suites/generate",
+        json={"suite_path": "suites/err.yaml", "ai_opt_in": True},
+        headers=headers,
+    )
+    assert err_suite.status_code == 201
+    assert err_suite.json()["ai_status"] == "provider_or_output_error"
+    assert budget._active == 0
+
+    # 4. Budget exhaustion blocks dispatch (cannot bypass via primary=True)
+    calls_before_exhaust = len(provider_requests)
+    budget.configure(reserve_pct=100)
+    exhausted = client.post(
+        f"/api/projects/{project_id}/plans", json={"ai_opt_in": True}, headers=headers
+    )
+    assert exhausted.status_code == 200
+    assert exhausted.json()["ai_status"] == "budget_exhausted"
+    assert len(provider_requests) == calls_before_exhaust
+    budget.configure(reserve_pct=0, rpm=100, rpd=1000, tpm=500_000, tpd=500_000)
+
+    # 5. Stale generation inputs fail 409 without overwriting
+    mode["behavior"] = "suite_valid"
+
+    class MutatingProvider(TransportBoundProvider):
+        def generate_yaml(self, system_prompt, user_prompt):
+            res = super().generate_yaml(system_prompt, user_prompt)
+            # Simulate concurrent profile update before final atomic suite write
+            client.put(
+                f"/api/projects/{project_id}/profile",
+                json={
+                    "content": "project_name: Audit\ndomain: updated\nnotes: [race]\n"
+                },
+                headers=headers,
+            )
+            return res
+
+    monkeypatch.setattr(ai_generator, "LiveHttpLLMProvider", MutatingProvider)
+    stale = client.post(
+        f"/api/projects/{project_id}/suites/generate",
+        json={"suite_path": "suites/stale.yaml", "ai_opt_in": True},
+        headers=headers,
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "stale_generation_inputs"
+    assert budget._active == 0
+
+    # 6. Second tenant isolated: cannot plan or generate against first user's project
+    client2 = TestClient(client.app, base_url="https://testserver")
+    assert _register(client2, "other-ai-tenant@example.com").status_code == 201
+    assert (
+        client2.post(
+            "/api/auth/login",
+            json={
+                "email": "other-ai-tenant@example.com",
+                "password": "LongPassword123",
+            },
+        ).status_code
+        == 200
+    )
+    csrf2 = client2.get("/api/auth/me").json()["csrf_token"]
+    denied = client2.post(
+        f"/api/projects/{project_id}/plans",
+        json={"ai_opt_in": True},
+        headers={"X-CSRF-Token": csrf2},
+    )
+    assert denied.status_code in (403, 404)

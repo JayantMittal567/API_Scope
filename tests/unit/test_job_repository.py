@@ -48,6 +48,60 @@ def test_schema_and_lifecycle(repo):
     ] == ["QUEUED", "RUNNING", "PROGRESS", "COMPLETED"]
 
 
+def test_public_job_claim_separation_cancellation_and_restart_recovery(repo):
+    job = repo.enqueue_runner_job(
+        "suite_run",
+        {"suite_path": "suite.yaml"},
+        "READ_ONLY",
+        "user:0123456789abcdef",
+        snapshot_sha256="a" * 64,
+        inputs_snapshot_json='{"suite_content":"{}"}',
+        execution_target_origin="https://api.example.test:443",
+        environment_snapshot_json=None,
+        execution_mode="public",
+    )
+    assert repo.claim_next_runner_job("local-runner") is None
+    claimed = repo.claim_next_public_job()
+    assert claimed is not None
+    assert claimed.job_id == job.job_id
+    assert claimed.execution_mode == "public"
+
+    canceled = repo.cancel_project_job(job.job_id)
+    assert canceled.status == "CANCELING"
+    finished = repo.complete_public_job(
+        job.job_id,
+        attempt_id=claimed.attempt_id,
+        snapshot_sha256="a" * 64,
+        terminal_status="CANCELED",
+        error_code="job_canceled",
+        error_message="canceled",
+        outcome_uncertain=False,
+        result_summary={"execution_mode": "public"},
+    )
+    assert finished.status == "CANCELED"
+    assert finished.result_origin == "cloud_public_executed"
+
+    interrupted = repo.enqueue_runner_job(
+        "suite_run",
+        {"suite_path": "suite.yaml"},
+        "READ_ONLY",
+        "user:0123456789abcdef",
+        snapshot_sha256="b" * 64,
+        inputs_snapshot_json='{"suite_content":"{}"}',
+        execution_target_origin="https://api.example.test:443",
+        environment_snapshot_json=None,
+        execution_mode="public",
+    )
+    started = repo.claim_next_public_job()
+    assert started is not None and started.job_id == interrupted.job_id
+    recovered = repo.reconcile_public_jobs()
+    assert recovered == [interrupted.job_id]
+    state = repo.get_job(interrupted.job_id)
+    assert state.status == "FAILED"
+    assert state.outcome_uncertain is True
+    assert repo.claim_next_public_job() is None
+
+
 def test_cancel_race_and_idempotency(repo):
     job = create(repo)
     running = repo.claim_next_queued()
@@ -881,3 +935,156 @@ def test_pre_3c_migration_failure_rolls_back_and_restores_foreign_keys(
             )
     finally:
         manager.close()
+
+
+def test_b22_f02_public_lease_expiry_cancel_race_and_result_requirements(repo):
+    from datetime import UTC, datetime, timedelta
+
+    from apiscope.core.results import RunResult
+
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    sample_run = RunResult(
+        run_id="public-run-1",
+        environment_name="public",
+        started_at=t0,
+        finished_at=t0 + timedelta(seconds=1),
+        duration_ms=100.0,
+        total_tests=1,
+        passed_tests=1,
+        failed_tests=0,
+        error_tests=0,
+        skipped_tests=0,
+        results=[],
+    )
+
+    expired_job = repo.enqueue_runner_job(
+        "suite_run",
+        {"suite_path": "suite.yaml"},
+        "READ_ONLY",
+        "user:0123456789abcdef",
+        snapshot_sha256="c" * 64,
+        inputs_snapshot_json='{"suite_content":"{}"}',
+        execution_target_origin="https://api.example.test:443",
+        environment_snapshot_json=None,
+        execution_mode="public",
+        now=t0,
+    )
+    claimed_expired = repo.claim_next_public_job(lease_ttl_s=10, now=t0)
+    assert claimed_expired is not None
+    after_expiry = t0 + timedelta(seconds=20)
+    with pytest.raises(JobStateConflictError, match="attempt_conflict"):
+        repo.heartbeat_public_job(
+            expired_job.job_id, claimed_expired.attempt_id, now=after_expiry
+        )
+    with pytest.raises(JobStateConflictError, match="attempt_conflict"):
+        repo.progress_public_job(
+            expired_job.job_id,
+            claimed_expired.attempt_id,
+            current=1,
+            total=1,
+            stage="executing",
+            message="late",
+            now=after_expiry,
+        )
+    with pytest.raises(JobStateConflictError, match="attempt_conflict"):
+        repo.complete_public_job(
+            expired_job.job_id,
+            attempt_id=claimed_expired.attempt_id,
+            snapshot_sha256="c" * 64,
+            terminal_status="COMPLETED",
+            error_code=None,
+            error_message=None,
+            outcome_uncertain=False,
+            result_summary={"execution_mode": "public"},
+            run_result=sample_run,
+            now=after_expiry,
+        )
+    reaped = repo.reconcile_public_leases(now=after_expiry)
+    assert reaped == [expired_job.job_id]
+    final_expired = repo.get_job(expired_job.job_id)
+    assert final_expired.status == "FAILED"
+    assert final_expired.error_code == "public_lease_expired_outcome_unknown"
+    assert final_expired.outcome_uncertain is True
+
+    canceled_job = repo.enqueue_runner_job(
+        "suite_run",
+        {"suite_path": "suite.yaml"},
+        "READ_ONLY",
+        "user:0123456789abcdef",
+        snapshot_sha256="d" * 64,
+        inputs_snapshot_json='{"suite_content":"{}"}',
+        execution_target_origin="https://api.example.test:443",
+        environment_snapshot_json=None,
+        execution_mode="public",
+        now=t0,
+    )
+    claimed_cancel = repo.claim_next_public_job(lease_ttl_s=60, now=t0)
+    assert claimed_cancel is not None
+    repo.cancel_project_job(canceled_job.job_id, now=t0 + timedelta(seconds=2))
+    with pytest.raises(JobStateConflictError, match="attempt_conflict"):
+        repo.complete_public_job(
+            canceled_job.job_id,
+            attempt_id=claimed_cancel.attempt_id,
+            snapshot_sha256="d" * 64,
+            terminal_status="COMPLETED",
+            error_code=None,
+            error_message=None,
+            outcome_uncertain=False,
+            result_summary={"execution_mode": "public"},
+            run_result=sample_run,
+            now=t0 + timedelta(seconds=3),
+        )
+    final_canceled = repo.complete_public_job(
+        canceled_job.job_id,
+        attempt_id=claimed_cancel.attempt_id,
+        snapshot_sha256="d" * 64,
+        terminal_status="CANCELED",
+        error_code="job_canceled",
+        error_message="canceled",
+        outcome_uncertain=False,
+        result_summary={"execution_mode": "public"},
+        now=t0 + timedelta(seconds=3),
+    )
+    assert final_canceled.status == "CANCELED"
+
+    completed_job = repo.enqueue_runner_job(
+        "suite_run",
+        {"suite_path": "suite.yaml"},
+        "READ_ONLY",
+        "user:0123456789abcdef",
+        snapshot_sha256="e" * 64,
+        inputs_snapshot_json='{"suite_content":"{}"}',
+        execution_target_origin="https://api.example.test:443",
+        environment_snapshot_json=None,
+        execution_mode="public",
+        now=t0,
+    )
+    claimed_ok = repo.claim_next_public_job(lease_ttl_s=60, now=t0)
+    assert claimed_ok is not None
+    with pytest.raises(JobPayloadError, match="run evidence"):
+        repo.complete_public_job(
+            completed_job.job_id,
+            attempt_id=claimed_ok.attempt_id,
+            snapshot_sha256="e" * 64,
+            terminal_status="COMPLETED",
+            error_code=None,
+            error_message=None,
+            outcome_uncertain=False,
+            result_summary={"execution_mode": "public"},
+            run_result=None,
+            now=t0 + timedelta(seconds=5),
+        )
+    persisted = repo.complete_public_job(
+        completed_job.job_id,
+        attempt_id=claimed_ok.attempt_id,
+        snapshot_sha256="e" * 64,
+        terminal_status="COMPLETED",
+        error_code=None,
+        error_message=None,
+        outcome_uncertain=False,
+        result_summary={"execution_mode": "public", "run_id": "public-run-1"},
+        run_result=sample_run,
+        now=t0 + timedelta(seconds=5),
+    )
+    assert persisted.status == "COMPLETED"
+    assert persisted.run_id == "public-run-1"

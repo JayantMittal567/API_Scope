@@ -8,9 +8,13 @@ import json
 import os
 import re
 import secrets
+import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
+from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,8 +25,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 from apiscope.analysis.deep_advisor import load_config as load_advisor_config
+from apiscope.core.advisor_budget import shared_budget
 from apiscope.core.config import AppConfig
 from apiscope.core.exceptions import ConfigurationError
+from apiscope.core.provenance import canonical_fingerprint
+from apiscope.core.suite_loader import load_suite_safely
 from apiscope.data.connection import DatabaseManager
 from apiscope.data.repositories import (
     CloudRepository,
@@ -34,21 +41,23 @@ from apiscope.data.repositories import (
     RunRepository,
     initialize_database,
 )
-from apiscope.definitions.collection import parse_collection
+from apiscope.definitions.collection import parse_collection, validate_safe_path
 from apiscope.definitions.environment import parse_secret_reference
+from apiscope.generators.ai_generator import AiGeneratorService, LLMConfig
 from apiscope.generators.openapi_importer import load_openapi_spec
 from apiscope.generators.project_profile import (
     MAX_PROFILE_FILE_BYTES,
     parse_project_profile,
 )
 from apiscope.generators.rule_generator import RuleBasedGenerator
-from apiscope.generators.service import dump_tests_to_yaml
+from apiscope.generators.service import dump_tests_to_yaml, test_definition_to_dict
 from apiscope.intelligence.models import profile_to_intelligence_report
 from apiscope.planning.approval_service import (
     ApprovalError,
     PlanningApprovalService,
     StalePlanError,
 )
+from apiscope.planning.cache import PlanningCache
 from apiscope.planning.service import TestPlanningService
 from apiscope.web.analysis_api import create_analysis_router
 from apiscope.web.auth import (
@@ -57,6 +66,12 @@ from apiscope.web.auth import (
     session_times,
     token_hash,
     verify_password,
+)
+from apiscope.web.cloud_public import (
+    CloudPublicWorker,
+    PublicExecutionConfig,
+    build_public_transport,
+    normalize_public_origin,
 )
 from apiscope.web.cloud_runner import (
     CloudRunnerCoordinator,
@@ -144,6 +159,17 @@ class GenerationRequest(BaseModel):
         default=None, pattern=r"^[0-9a-f]{64}$"
     )
     overwrite: StrictBool = False
+    ai_opt_in: StrictBool = False
+
+
+class ProjectPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ai_opt_in: StrictBool = False
+
+
+class PublicOriginAuthorizationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    origin: StrictStr = Field(min_length=1, max_length=2048)
 
 
 class PairingCodeRequest(BaseModel):
@@ -185,6 +211,48 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
             "Cloud mode requires non-loopback bind and validated absolute persistent storage."
         )
     root = Path(config.data_root).resolve()
+    # Capture only server process configuration. Project files and request bodies
+    # never participate in credential resolution.
+    cloud_llm = LLMConfig.from_env(provider="gemini")
+    cloud_ai_budget = shared_budget()
+    cloud_ai_usage_lock = threading.Lock()
+    cloud_user_calls: dict[str, list[float]] = {}
+    cloud_project_calls: dict[str, list[float]] = {}
+
+    def reserve_tenant_ai(self_user_id: str, project_id: str) -> float | None:
+        now = time.monotonic()
+        with cloud_ai_usage_lock:
+            user_calls = [
+                stamp
+                for stamp in cloud_user_calls.get(self_user_id, [])
+                if now - stamp < 60
+            ]
+            project_calls = [
+                stamp
+                for stamp in cloud_project_calls.get(project_id, [])
+                if now - stamp < 60
+            ]
+            if len(user_calls) >= 10 or len(project_calls) >= 4:
+                cloud_user_calls[self_user_id] = user_calls
+                cloud_project_calls[project_id] = project_calls
+                return None
+            user_calls.append(now)
+            project_calls.append(now)
+            cloud_user_calls[self_user_id] = user_calls
+            cloud_project_calls[project_id] = project_calls
+            return now
+
+    def release_tenant_ai(user_id: str, project_id: str, stamp: float | None) -> None:
+        if stamp is None:
+            return
+        with cloud_ai_usage_lock:
+            user_calls = cloud_user_calls.get(user_id, [])
+            with suppress(ValueError):
+                user_calls.remove(stamp)
+            project_calls = cloud_project_calls.get(project_id, [])
+            with suppress(ValueError):
+                project_calls.remove(stamp)
+
     root.mkdir(parents=True, exist_ok=True)
     if root.is_symlink():
         raise ConfigurationError("Cloud data root cannot be a symlink.")
@@ -198,12 +266,38 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         raise ConfigurationError("Cloud mode requires APISCOPE_CSRF_SECRET.")
     app = FastAPI(title="ApiScope Cloud Foundation")
     cloud_repo = CloudRepository(DatabaseManager(db_path))
+    public_execution_config = PublicExecutionConfig.from_env()
+    admin_token = os.getenv("APISCOPE_CLOUD_ADMIN_TOKEN", "")
+    if public_execution_config.enabled and len(admin_token) < 32:
+        raise ConfigurationError(
+            "Enabled public execution requires APISCOPE_CLOUD_ADMIN_TOKEN with at least 32 characters."
+        )
     coordinator = CloudRunnerCoordinator(
         data_root=root,
         cloud_repo=cloud_repo,
         server_environment=config.environment,
+        public_config=public_execution_config,
     )
     coordinator.reconcile_startup()
+    public_worker = CloudPublicWorker(
+        data_root=root,
+        cloud_repo=cloud_repo,
+        public_config=public_execution_config,
+        claim_lock=coordinator._claim_lock,
+        transport_factory=build_public_transport,
+    )
+    app.state.cloud_public_worker = public_worker
+
+    def start_public_worker() -> None:
+        if public_execution_config.enabled:
+            public_worker.start()
+
+    def stop_public_worker() -> None:
+        public_worker.stop()
+
+    app.router.on_startup.append(start_public_worker)
+    app.router.on_shutdown.append(stop_public_worker)
+
     attempts: dict[str, list[float]] = {"register": [], "login": []}
 
     @app.exception_handler(RequestValidationError)
@@ -759,7 +853,9 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         )
 
     @app.post("/api/projects/{project_id}/plans")
-    def create_project_plan(project_id: str, request: Request):
+    def create_project_plan(
+        project_id: str, request: Request, payload: ProjectPlanRequest | None = None
+    ):
         workspace = owned_root(project_id, request)
         check_csrf(request)
         spec = workspace / "specs" / "openapi.yaml"
@@ -772,6 +868,9 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                 )
             try:
                 load_openapi_spec("specs/openapi.yaml", workspace)
+                if spec.stat().st_size > 5_242_880:
+                    raise ValueError("specification_too_large")
+                spec_bytes = spec.read_bytes()
                 profile_path = workspace / "profile.yaml"
                 if profile_path.is_symlink():
                     raise ValueError("invalid_profile")
@@ -784,13 +883,104 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                     )
                     intel = profile_to_intelligence_report(profile)
                 spec_sha, profile_sha = _input_fingerprints(workspace)
-                plan = TestPlanningService().plan_tests(
-                    spec_path=spec,
-                    intelligence_path=intel,
-                    enable_ai=False,
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(
+                    422, detail={"code": "project_planning_failed"}
+                ) from None
+
+        ai_opt_in = bool(payload and payload.ai_opt_in)
+        ai_status = "deterministic"
+        enable_ai = ai_opt_in and bool(cloud_llm.api_key)
+        reservation = None
+        tenant_stamp = None
+        plan = None
+        ai_dispatched = False
+        if ai_opt_in and not cloud_llm.api_key:
+            ai_status = "unavailable"
+        elif enable_ai:
+            tenant_stamp = reserve_tenant_ai(request.state.user_id, project_id)
+            if tenant_stamp is None:
+                enable_ai = False
+                ai_status = "budget_exhausted"
+            else:
+                reservation = cloud_ai_budget.reserve(6_000)
+                if reservation.code != "admitted":
+                    release_tenant_ai(request.state.user_id, project_id, tenant_stamp)
+                    enable_ai = False
+                    ai_status = "budget_exhausted"
+        try:
+            with tempfile.TemporaryDirectory(prefix="apiscope-cloud-plan-") as temp_dir:
+                temp_root = Path(temp_dir)
+                spec_snapshot = temp_root / "openapi.yaml"
+                spec_snapshot.write_bytes(spec_bytes)
+                request_llm = (
+                    replace(cloud_llm, reserve_primary_budget=False)
+                    if enable_ai
+                    else None
                 )
-                plan.contract_ref = "specs/openapi.yaml"
-                plan.intelligence_ref = "profile.yaml" if intel is not None else ""
+                plan = TestPlanningService(
+                    cache=PlanningCache(temp_root / "cache")
+                ).plan_tests(
+                    spec_path=spec_snapshot,
+                    intelligence_path=intel,
+                    enable_ai=enable_ai,
+                    llm_config=request_llm,
+                )
+            if enable_ai:
+                usage_state = str(plan.ai_usage.status).upper()
+                ai_dispatched = (plan.ai_usage.calls_made > 0) or (
+                    usage_state not in {"CACHED"}
+                    and not usage_state.startswith("SKIPPED")
+                )
+                ai_status = (
+                    "enabled"
+                    if usage_state in {"COMPLETED", "CACHED"}
+                    else "budget_exhausted"
+                    if "BUDGET" in usage_state or "QUOTA" in usage_state
+                    else "provider_or_output_error"
+                )
+        except Exception:
+            if not enable_ai:
+                raise HTTPException(
+                    422, detail={"code": "project_planning_failed"}
+                ) from None
+            ai_status = "provider_or_output_error"
+            ai_dispatched = True
+            with tempfile.TemporaryDirectory(prefix="apiscope-cloud-plan-") as temp_dir:
+                temp_root = Path(temp_dir)
+                spec_snapshot = temp_root / "openapi.yaml"
+                spec_snapshot.write_bytes(spec_bytes)
+                plan = TestPlanningService(
+                    cache=PlanningCache(temp_root / "cache")
+                ).plan_tests(
+                    spec_path=spec_snapshot, intelligence_path=intel, enable_ai=False
+                )
+        finally:
+            if reservation is not None and reservation.code == "admitted":
+                observed_tokens = (
+                    plan.ai_usage.total_tokens
+                    if (
+                        plan is not None
+                        and ai_dispatched
+                        and type(plan.ai_usage.total_tokens) is int
+                        and plan.ai_usage.total_tokens > 0
+                    )
+                    else None
+                )
+                cloud_ai_budget.settle(
+                    reservation,
+                    actual_tokens=observed_tokens,
+                    dispatched=ai_dispatched,
+                )
+
+        plan.contract_ref = "specs/openapi.yaml"
+        plan.intelligence_ref = "profile.yaml" if intel is not None else ""
+        with file_lock(workspace):
+            try:
+                if _input_fingerprints(workspace) != (spec_sha, profile_sha):
+                    raise HTTPException(409, detail={"code": "stale_plan_inputs"})
                 folder = workspace / "plans"
                 folder.mkdir(exist_ok=True)
                 _atomic_write_bytes(
@@ -825,6 +1015,7 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                     "plan_hash": plan_hash,
                     "stale": False,
                     "limitations": limitations,
+                    "ai_status": ai_status,
                 }
             except HTTPException:
                 raise
@@ -850,6 +1041,115 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         )
         project_secret = suite_secret_for(project_id)
         spec = workspace / "specs" / "openapi.yaml"
+        ai_tests = None
+        ai_status = "deterministic"
+        ai_input_fingerprints = None
+        with file_lock(workspace), file_lock(target_path):
+            current_hash = (
+                suite_revision(target_path.read_bytes(), project_secret)
+                if target_path.is_file() and not target_path.is_symlink()
+                else None
+            )
+            if target_path.is_symlink():
+                raise HTTPException(422, detail={"code": "invalid_workspace_reference"})
+            if current_hash is not None and (
+                not payload.overwrite
+                or payload.expected_suite_hash is None
+                or not hmac.compare_digest(payload.expected_suite_hash, current_hash)
+            ):
+                raise HTTPException(
+                    409,
+                    detail={
+                        "code": "suite_exists",
+                        "suite_path": payload.suite_path,
+                        "current_suite_hash": current_hash,
+                    },
+                )
+            if current_hash is None and payload.expected_suite_hash is not None:
+                raise HTTPException(409, detail={"code": "stale_suite_revision"})
+        if payload.ai_opt_in:
+            if not cloud_llm.api_key:
+                ai_status = "unavailable"
+            else:
+                with file_lock(workspace):
+                    if spec.is_symlink() or not spec.is_file():
+                        raise HTTPException(
+                            409, detail={"code": "project_specification_required"}
+                        )
+                    profile_path = workspace / "profile.yaml"
+                    if profile_path.is_symlink() or not profile_path.is_file():
+                        ai_status = "unavailable"
+                    else:
+                        if (
+                            spec.stat().st_size > 5_242_880
+                            or profile_path.stat().st_size > MAX_PROFILE_FILE_BYTES
+                        ):
+                            raise HTTPException(
+                                422, detail={"code": "invalid_project_input"}
+                            )
+                        spec_bytes = spec.read_bytes()
+                        profile_bytes = profile_path.read_bytes()
+                        try:
+                            parse_project_profile(bounded_yaml_load(profile_bytes))
+                        except Exception:
+                            raise HTTPException(
+                                422, detail={"code": "invalid_profile"}
+                            ) from None
+                        ai_input_fingerprints = _input_fingerprints(workspace)
+                if ai_status == "deterministic":
+                    tenant_stamp = reserve_tenant_ai(request.state.user_id, project_id)
+                    if tenant_stamp is None:
+                        ai_status = "budget_exhausted"
+                        reservation = None
+                    else:
+                        reservation = cloud_ai_budget.reserve(6_000)
+                        if reservation.code != "admitted":
+                            release_tenant_ai(
+                                request.state.user_id, project_id, tenant_stamp
+                            )
+                            ai_status = "budget_exhausted"
+                else:
+                    reservation = None
+                if (
+                    ai_status == "deterministic"
+                    and reservation is not None
+                    and reservation.code == "admitted"
+                ):
+                    request_llm = replace(cloud_llm, reserve_primary_budget=False)
+                    ai_svc = AiGeneratorService(config=request_llm)
+                    observed_tokens = None
+                    try:
+                        with tempfile.TemporaryDirectory(
+                            prefix="apiscope-cloud-ai-"
+                        ) as temp_dir:
+                            temp_root = Path(temp_dir)
+                            (temp_root / "specs").mkdir()
+                            (temp_root / "specs" / "openapi.yaml").write_bytes(
+                                spec_bytes
+                            )
+                            (temp_root / "profile.yaml").write_bytes(profile_bytes)
+                            collection = ai_svc.generate_ai_suite(
+                                "specs/openapi.yaml",
+                                "profile.yaml",
+                                "suite.yaml",
+                                module=payload.module,
+                                base_dir=temp_root,
+                            )
+                            ai_tests = collection.tests
+                            ai_status = "enabled"
+                            raw_obs = getattr(
+                                ai_svc._provider, "last_total_tokens", None
+                            )
+                            if type(raw_obs) is int and raw_obs >= 0:
+                                observed_tokens = raw_obs
+                    except Exception:
+                        ai_status = "provider_or_output_error"
+                    finally:
+                        cloud_ai_budget.settle(
+                            reservation,
+                            actual_tokens=observed_tokens,
+                            dispatched=True,
+                        )
         with file_lock(workspace), file_lock(target_path):
             if spec.is_symlink():
                 raise HTTPException(422, detail={"code": "invalid_specification"})
@@ -871,6 +1171,11 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                     ) from None
             if target_path.is_symlink():
                 raise HTTPException(422, detail={"code": "invalid_workspace_reference"})
+            if (
+                ai_input_fingerprints is not None
+                and _input_fingerprints(workspace) != ai_input_fingerprints
+            ):
+                raise HTTPException(409, detail={"code": "stale_generation_inputs"})
             exists = target_path.is_file()
             current_hash = (
                 suite_revision(target_path.read_bytes(), project_secret)
@@ -898,9 +1203,11 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                 raise HTTPException(409, detail={"code": "stale_suite_revision"})
             try:
                 loaded_spec = load_openapi_spec("specs/openapi.yaml", workspace)
-                tests = RuleBasedGenerator().generate_tests(
-                    loaded_spec, module=payload.module
-                )
+                tests = ai_tests
+                if tests is None:
+                    tests = RuleBasedGenerator().generate_tests(
+                        loaded_spec, module=payload.module
+                    )
                 if not tests:
                     raise ValueError("no_tests_generated")
                 coll_name = f"{loaded_spec.title} Generated Suite"
@@ -934,6 +1241,7 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                 "name": coll_name,
                 "module": coll_module,
                 "test_count": len(tests),
+                "ai_status": ai_status,
             }
 
     @app.get("/api/projects/{project_id}/plans/{plan_id}")
@@ -1189,6 +1497,8 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
             load_plan_meta_fn=_load_plan_meta,
             input_fingerprints_fn=_input_fingerprints,
         )
+        if record.execution_mode == "public":
+            public_worker.notify_new_job()
         return {
             "job_id": record.job_id,
             "status": record.status,
@@ -1204,6 +1514,8 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         record = coordinator.enqueue_manual_lab(
             project_row=row, workspace=workspace, payload=payload
         )
+        if record.execution_mode == "public":
+            public_worker.notify_new_job()
         return {
             "job_id": record.job_id,
             "status": record.status,
@@ -1265,6 +1577,171 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
             raise HTTPException(404, detail={"code": "not_found"})
         return serialize_project_job(record)
 
+    @app.get("/api/projects/{project_id}/jobs/{job_id}/events")
+    def project_job_events(
+        project_id: str,
+        job_id: str,
+        request: Request,
+        after_event_id: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        workspace = owned_root(project_id, request)
+        if not _valid_uuid(job_id):
+            raise HTTPException(404, detail={"code": "not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "not_found"})
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            page = JobRepository(mgr, initialize=False).list_events_after(
+                job_id, after_event_id, limit
+            )
+        except JobNotFoundError:
+            raise HTTPException(404, detail={"code": "not_found"}) from None
+        except Exception:
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        finally:
+            mgr.close()
+        return {
+            "items": page.events,
+            "after_event_id": after_event_id,
+            "limit": limit,
+            "history_incomplete": page.history_incomplete,
+        }
+
+    @app.get("/api/projects/{project_id}/runs/{run_id}")
+    def get_project_run(project_id: str, run_id: str, request: Request):
+        workspace = owned_root(project_id, request)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
+            raise HTTPException(404, detail={"code": "run_not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "run_not_found"})
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            run = RunRepository(mgr, initialize=False).get_run(
+                run_id, max_cases=10_000, include_assertions=True
+            )
+        except ValueError as exc:
+            if str(exc) == "analysis_limit_exceeded":
+                raise HTTPException(
+                    413, detail={"code": "analysis_limit_exceeded"}
+                ) from None
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        except Exception:
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        finally:
+            mgr.close()
+        if run is None:
+            raise HTTPException(404, detail={"code": "run_not_found"})
+        result = run.to_dict()
+        result["source_fingerprints"] = run.source_fingerprints
+        return result
+
+    @app.get("/api/projects/{project_id}/runs/{run_id}/cases/definition")
+    def project_case_definition(
+        project_id: str,
+        run_id: str,
+        request: Request,
+        case_index: int = Query(ge=0),
+        row_index: int | None = Query(default=None, ge=0),
+    ):
+        workspace = owned_root(project_id, request)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
+            raise HTTPException(404, detail={"code": "case_not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "case_not_found"})
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            run = RunRepository(mgr, initialize=False).get_run(
+                run_id, max_cases=10_000, include_assertions=False
+            )
+        except Exception:
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        finally:
+            mgr.close()
+        if run is None or case_index >= len(run.results):
+            raise HTTPException(404, detail={"code": "case_not_found"})
+        case = run.results[case_index]
+        if row_index is not None and case.row_index != row_index:
+            raise HTTPException(404, detail={"code": "case_not_found"})
+        if not case.source_ref or not case.source_fingerprint:
+            return {
+                "state": "no_provenance",
+                "definition": None,
+                "unresolved": ["source provenance unavailable"],
+                "case_index": case_index,
+                "row_index": case.row_index,
+            }
+        try:
+            validate_safe_path(workspace, case.source_ref)
+            collection = load_suite_safely(case.source_ref, workspace)
+            candidates = [
+                item
+                for item in collection.tests
+                if item.name == case.test_name
+                and item.module.casefold() == case.module.casefold()
+            ]
+            if len(candidates) != 1:
+                return {
+                    "state": "changed" if candidates else "missing",
+                    "definition": None,
+                    "unresolved": [
+                        "source identity is ambiguous"
+                        if candidates
+                        else "source definition missing"
+                    ],
+                    "requires_acknowledgment": bool(candidates),
+                    "case_index": case_index,
+                    "row_index": case.row_index,
+                }
+            current = candidates[0]
+            definition = test_definition_to_dict(current)
+            fingerprint = canonical_fingerprint(
+                {
+                    "name": current.name,
+                    "module": current.module,
+                    "tags": current.tags,
+                    "request": current.request,
+                    "extract": current.extract,
+                    "assertions": current.assertions,
+                    "source": current.source,
+                    "status": current.status,
+                }
+            )
+            state = "current" if fingerprint == case.source_fingerprint else "changed"
+            governance = {
+                key: definition.pop(key, None) for key in ("source", "status")
+            }
+            from apiscope.web.suite_workspace import _project_test
+
+            unresolved = (
+                ["parameter values are not stored in run provenance"]
+                if case.row_index is not None
+                else []
+            )
+            return {
+                "state": state,
+                "definition": _project_test(definition),
+                "governance": governance,
+                "executable": False,
+                "source_ref": case.source_ref,
+                "suite_path": case.source_ref,
+                "unresolved": unresolved,
+                "case_index": case_index,
+                "row_index": case.row_index,
+                "requires_acknowledgment": state != "current" or bool(unresolved),
+            }
+        except Exception:
+            return {
+                "state": "missing",
+                "definition": None,
+                "unresolved": ["source unavailable"],
+                "case_index": case_index,
+                "row_index": case.row_index,
+            }
+
     @app.post("/api/projects/{project_id}/jobs/{job_id}/cancel")
     def cancel_project_job(project_id: str, job_id: str, request: Request):
         workspace = owned_root(project_id, request)
@@ -1289,6 +1766,7 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                 mgr.close()
             if record.status == "CANCELED":
                 repo().remove_active_lease(job_id)
+        public_worker.notify_cancel(job_id)
         return {"job_id": record.job_id, "status": record.status}
 
     @app.get("/api/projects/{project_id}/mutation-reports/{report_id}")
@@ -1396,10 +1874,124 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
             },
         }
 
+    @app.get("/api/projects/{project_id}/mutation-reports/{report_id}/targets")
+    def list_project_mutation_targets(
+        project_id: str, report_id: str, request: Request
+    ):
+        workspace = owned_root(project_id, request)
+        if not _valid_uuid(report_id):
+            raise HTTPException(404, detail={"code": "report_not_found"})
+        db_file = workspace / "history.sqlite"
+        if not db_file.is_file():
+            raise HTTPException(404, detail={"code": "report_not_found"})
+        mgr = DatabaseManager(db_file, read_only=True)
+        try:
+            record = JobRepository(mgr, initialize=False).get_mutation_report(report_id)
+        except Exception:
+            raise HTTPException(503, detail={"code": "history_unavailable"}) from None
+        finally:
+            mgr.close()
+        if record is None:
+            raise HTTPException(404, detail={"code": "report_not_found"})
+        nav = record.target_navigation or []
+        targets = [
+            {
+                "target_id": item["target_id"],
+                "test_name": item["test_name"],
+                "module": item["module"],
+                "row_index": item["row_index"],
+                "source_state": "no_provenance"
+                if not item.get("source_ref")
+                else "available",
+                "surviving_categories": _survivors_for_target(
+                    record.report, item["target_id"]
+                ),
+            }
+            for item in nav[:200]
+        ]
+        return {"report_id": report_id, "targets": targets, "truncated": len(nav) > 200}
+
     def _resolve_project_analysis_context(request: Request) -> tuple[Path, Path]:
         project_id = request.path_params.get("project_id", "")
         workspace = owned_root(project_id, request)
         return workspace, workspace / "history.sqlite"
+
+    def require_cloud_admin(request: Request) -> None:
+        supplied = request.headers.get("X-ApiScope-Admin-Token", "")
+        if len(admin_token) < 32 or not hmac.compare_digest(supplied, admin_token):
+            raise HTTPException(403, detail={"code": "admin_unauthorized"})
+
+    def authorize_public_origin(
+        project_id: str, payload: PublicOriginAuthorizationRequest
+    ):
+        project_row = repo().project_by_id(project_id)
+        if project_row is None:
+            raise HTTPException(404, detail={"code": "project_not_found"})
+        try:
+            project_cfg = json.loads(project_row["config_json"])
+        except Exception:
+            raise HTTPException(
+                422, detail={"code": "invalid_project_target"}
+            ) from None
+        requested_origin = normalize_public_origin(payload.origin)
+        configured_origin = normalize_public_origin(project_cfg.get("target_origin"))
+        if (
+            project_cfg.get("target_mode") != "public"
+            or requested_origin is None
+            or requested_origin != configured_origin
+        ):
+            raise HTTPException(422, detail={"code": "project_origin_mismatch"})
+        now = datetime.now(UTC).isoformat()
+        grant_id = hashlib.sha256(admin_token.encode("utf-8")).hexdigest()[:16]
+        repo().authorize_public_origin(project_id, requested_origin, grant_id, now)
+        public_worker.notify_new_job()
+        return {
+            "project_id": project_id,
+            "origin": requested_origin,
+            "authorized": True,
+        }
+
+    @app.post("/api/admin/projects/{project_id}/public-origin")
+    def bind_public_origin(
+        project_id: str, payload: PublicOriginAuthorizationRequest, request: Request
+    ):
+        require_cloud_admin(request)
+        return authorize_public_origin(project_id, payload)
+
+    @app.post("/api/admin/projects/{project_id}/public-origin/revoke")
+    def unbind_public_origin(
+        project_id: str, payload: PublicOriginAuthorizationRequest, request: Request
+    ):
+        require_cloud_admin(request)
+        project_row = repo().project_by_id(project_id)
+        origin = normalize_public_origin(payload.origin)
+        if project_row is None or origin is None:
+            raise HTTPException(404, detail={"code": "public_origin_not_found"})
+        if not repo().revoke_public_origin(
+            project_id, origin, datetime.now(UTC).isoformat()
+        ):
+            raise HTTPException(404, detail={"code": "public_origin_not_found"})
+        workspace = coordinator.project_workspace(project_id)
+        db_file = workspace / "history.sqlite"
+        if db_file.is_file() and not workspace.is_symlink():
+            with file_lock(workspace):
+                mgr = DatabaseManager(db_file)
+                try:
+                    job_repo = JobRepository(mgr)
+                    active_jobs = job_repo.list_jobs(limit=100)
+                    for job in active_jobs:
+                        if (
+                            job.execution_mode == "public"
+                            and job.execution_target_origin == origin
+                            and job.status
+                            in {"QUEUED", "CLAIMED", "RUNNING", "CANCELING"}
+                        ):
+                            with suppress(JobStateConflictError):
+                                job_repo.cancel_project_job(job.job_id)
+                            public_worker.notify_cancel(job.job_id)
+                finally:
+                    mgr.close()
+        return {"project_id": project_id, "origin": origin, "authorized": False}
 
     app.include_router(
         create_analysis_router(

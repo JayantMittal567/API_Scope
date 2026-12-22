@@ -251,6 +251,7 @@ class JobRecord:
     idempotency_key: str | None = None
     result_payload_sha256: str | None = None
     mutation_report_id: str | None = None
+    execution_mode: str | None = None
 
 
 class RunnerPairingLimitError(Exception):
@@ -603,6 +604,7 @@ def _jobs_table_sql(table_name: str = "jobs") -> str:
         idempotency_key TEXT,
         result_payload_sha256 TEXT,
         mutation_report_id TEXT,
+        execution_mode TEXT,
         CHECK(progress_total IS NULL OR progress_current <= progress_total),
         CHECK((status IN ('COMPLETED','FAILED','CANCELED') AND finished_at IS NOT NULL) OR
               (status IN ('QUEUED','CLAIMED','RUNNING','CANCELING') AND finished_at IS NULL)),
@@ -679,6 +681,15 @@ def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
         events_row is None or "CHECK" not in events_sql or "CLAIMED" in events_sql
     )
     if jobs_ready and events_ready:
+        existing_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        if "execution_mode" not in existing_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN execution_mode TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_exec_mode "
+                "ON jobs(execution_mode, status, created_at, job_id)"
+            )
         return
     if not all(kind in schema_sql for kind in ("suite_run", "guided_preview")):
         raise sqlite3.DatabaseError("Unsupported existing jobs schema")
@@ -761,6 +772,7 @@ def _migrate_jobs_for_mutation_campaign(conn: sqlite3.Connection) -> None:
                 "idempotency_key",
                 "result_payload_sha256",
                 "mutation_report_id",
+                "execution_mode",
             ]
             common_cols = [c for c in target_cols if c in existing_cols]
             names = ",".join(common_cols)
@@ -962,6 +974,14 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_job_events_job_event ON job_events(job_id, event_id)"
+    )
+    existing_job_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+    }
+    if "execution_mode" not in existing_job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN execution_mode TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_exec_mode ON jobs(execution_mode, status, created_at, job_id)"
     )
     _create_mutation_report_schema(conn)
 
@@ -1245,7 +1265,54 @@ class CloudRepository:
                     job_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, user_id TEXT NOT NULL,
                     runner_id TEXT NOT NULL, lease_expires_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS cloud_public_authorizations (
+                    project_id TEXT NOT NULL REFERENCES cloud_projects(project_id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL,
+                    granted_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    PRIMARY KEY (project_id, origin)
+                );
             """)
+
+    def authorize_public_origin(
+        self, project_id: str, origin: str, granted_by: str, now: str
+    ) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                """INSERT INTO cloud_public_authorizations(
+                    project_id, origin, granted_by, created_at, revoked_at
+                ) VALUES(?,?,?,?,NULL)
+                ON CONFLICT(project_id, origin) DO UPDATE SET
+                    granted_by=excluded.granted_by,
+                    created_at=excluded.created_at,
+                    revoked_at=NULL""",
+                (project_id, origin, granted_by, now),
+            )
+
+    def revoke_public_origin(self, project_id: str, origin: str, now: str) -> bool:
+        with self.db.connection() as conn:
+            cur = conn.execute(
+                "UPDATE cloud_public_authorizations SET revoked_at=? WHERE project_id=? AND origin=? AND revoked_at IS NULL",
+                (now, project_id, origin),
+            )
+            return cur.rowcount == 1
+
+    def is_public_origin_authorized(self, project_id: str, origin: str) -> bool:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM cloud_public_authorizations WHERE project_id=? AND origin=? AND revoked_at IS NULL",
+                (project_id, origin),
+            ).fetchone()
+            return row is not None
+
+    def has_public_project_bindings(self, project_id: str) -> bool:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM cloud_public_authorizations WHERE project_id=? LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            return row is not None
 
     def create_pairing_code(
         self,
@@ -1595,6 +1662,21 @@ class CloudRepository:
                 (project_id, user_id),
             ).fetchone()
 
+    def project_by_id(self, project_id: str) -> sqlite3.Row | None:
+        with self.db.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM cloud_projects WHERE project_id=?",
+                (project_id,),
+            ).fetchone()
+
+    def list_all_projects(self) -> list[sqlite3.Row]:
+        with self.db.connection() as conn:
+            return list(
+                conn.execute(
+                    "SELECT * FROM cloud_projects ORDER BY created_at, project_id"
+                )
+            )
+
     def update_project(
         self, project_id: str, user_id: str, name: str, config_json: str, now: str
     ) -> bool:
@@ -1677,6 +1759,7 @@ class JobRepository:
             row["idempotency_key"] if "idempotency_key" in keys else None,
             row["result_payload_sha256"] if "result_payload_sha256" in keys else None,
             row["mutation_report_id"] if "mutation_report_id" in keys else None,
+            row["execution_mode"] if "execution_mode" in keys else None,
         )
 
     @staticmethod
@@ -2521,6 +2604,7 @@ class JobRepository:
         inputs_snapshot_json: str,
         execution_target_origin: str | None,
         environment_snapshot_json: str | None,
+        execution_mode: str = "local",
         max_active: int = 20,
         now: datetime | None = None,
     ) -> JobRecord:
@@ -2531,6 +2615,8 @@ class JobRepository:
             "mutation_campaign",
         }:
             raise JobPayloadError("Invalid runner job type")
+        if execution_mode not in {"local", "public"}:
+            raise JobPayloadError("Invalid execution mode")
         if safety_mode not in {"READ_ONLY", "PERMIT_MUTATIONS"}:
             raise JobPayloadError("Invalid safety mode")
         if not re.fullmatch(r"[0-9a-f]{64}", snapshot_sha256):
@@ -2554,8 +2640,8 @@ class JobRepository:
                             """INSERT INTO jobs(
                                 job_id,job_type,status,payload_json,safety_mode,actor_session_id,
                                 snapshot_sha256,inputs_snapshot_json,execution_target_origin,
-                                environment_snapshot_json,created_at,updated_at
-                            ) VALUES(?,?,'QUEUED',?,?,?,?,?,?,?,?,?)""",
+                                environment_snapshot_json,execution_mode,created_at,updated_at
+                            ) VALUES(?,?,'QUEUED',?,?,?,?,?,?,?,?,?,?)""",
                             (
                                 job_id,
                                 job_type,
@@ -2566,6 +2652,7 @@ class JobRepository:
                                 inputs_snapshot_json,
                                 execution_target_origin,
                                 environment_snapshot_json,
+                                execution_mode,
                                 stamp,
                                 stamp,
                             ),
@@ -2606,7 +2693,7 @@ class JobRepository:
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT job_id FROM jobs WHERE status='QUEUED' AND inputs_snapshot_json IS NOT NULL ORDER BY created_at, job_id LIMIT 1"
+                "SELECT job_id FROM jobs WHERE status='QUEUED' AND inputs_snapshot_json IS NOT NULL AND (execution_mode IS NULL OR execution_mode='local') ORDER BY created_at, job_id LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -2956,7 +3043,7 @@ class JobRepository:
             conn.execute("BEGIN IMMEDIATE")
             rows = list(
                 conn.execute(
-                    "SELECT job_id, status, runner_id, lease_expires_at FROM jobs WHERE status IN ('CLAIMED','RUNNING','CANCELING') ORDER BY job_id"
+                    "SELECT job_id, status, runner_id, lease_expires_at FROM jobs WHERE status IN ('CLAIMED','RUNNING','CANCELING') AND (execution_mode IS NULL OR execution_mode != 'public') ORDER BY job_id"
                 )
             )
             for row in rows:
@@ -3013,6 +3100,327 @@ class JobRepository:
                     "SELECT job_id FROM jobs WHERE status IN ('CLAIMED','RUNNING','CANCELING')"
                 )
             }
+
+    def claim_next_public_job(
+        self,
+        *,
+        lease_ttl_s: int = 60,
+        now: datetime | None = None,
+    ) -> JobRecord | None:
+        from datetime import timedelta
+
+        current = now or datetime.now(UTC)
+        stamp = _job_timestamp(current)
+        expires = _job_timestamp(current + timedelta(seconds=lease_ttl_s))
+        attempt_id = str(uuid.uuid4())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT job_id FROM jobs WHERE status='QUEUED' AND inputs_snapshot_json IS NOT NULL AND execution_mode='public' ORDER BY created_at, job_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            cur = conn.execute(
+                """UPDATE jobs SET
+                    status='RUNNING',runner_id=NULL,attempt_id=?,lease_expires_at=?,
+                    last_progress_seq=0,started_at=?,updated_at=?
+                WHERE job_id=? AND status='QUEUED' AND execution_mode='public'""",
+                (attempt_id, expires, stamp, stamp, row[0]),
+            )
+            if cur.rowcount != 1:
+                return None
+            self._event(
+                conn,
+                row[0],
+                "RUNNING",
+                "Public execution started",
+                {"attempt_id": attempt_id, "execution_mode": "public"},
+                stamp,
+            )
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (row[0],)).fetchone()
+            )
+
+    def heartbeat_public_job(
+        self,
+        job_id: str,
+        attempt_id: str,
+        *,
+        lease_ttl_s: int = 60,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        from datetime import timedelta
+
+        current = now or datetime.now(UTC)
+        stamp = _job_timestamp(current)
+        expires = _job_timestamp(current + timedelta(seconds=lease_ttl_s))
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if (
+                row["execution_mode"] != "public"
+                or row["attempt_id"] != attempt_id
+                or row["status"] not in {"CLAIMED", "RUNNING", "CANCELING"}
+                or not row["lease_expires_at"]
+                or row["lease_expires_at"] <= stamp
+            ):
+                raise JobStateConflictError("attempt_conflict")
+            cur = conn.execute(
+                """UPDATE jobs SET lease_expires_at=?,updated_at=?
+                WHERE job_id=? AND attempt_id=? AND execution_mode='public'
+                  AND status IN ('CLAIMED','RUNNING','CANCELING')
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > ?""",
+                (expires, stamp, job_id, attempt_id, stamp),
+            )
+            if cur.rowcount != 1:
+                raise JobStateConflictError("attempt_conflict")
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            )
+
+    def progress_public_job(
+        self,
+        job_id: str,
+        attempt_id: str,
+        *,
+        current: int,
+        total: int | None,
+        stage: str,
+        message: str,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        if (
+            type(current) is not int
+            or current < 0
+            or (
+                total is not None
+                and (type(total) is not int or total < 0 or current > total)
+            )
+        ):
+            raise JobPayloadError("Invalid progress")
+        safe_msg = (
+            message.encode("utf-8")[:240].decode("utf-8", errors="ignore")
+            if isinstance(message, str)
+            else ""
+        )
+        stamp = _job_timestamp(now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if (
+                row["execution_mode"] != "public"
+                or row["attempt_id"] != attempt_id
+                or row["status"] not in {"RUNNING", "CANCELING"}
+                or not row["lease_expires_at"]
+                or row["lease_expires_at"] <= stamp
+            ):
+                raise JobStateConflictError("attempt_conflict")
+            next_current = max(int(row["progress_current"]), current)
+            if total is not None:
+                next_current = min(next_current, total)
+            cur = conn.execute(
+                """UPDATE jobs SET
+                    progress_current=?,progress_total=?,progress_message=?,updated_at=?
+                WHERE job_id=? AND attempt_id=? AND execution_mode='public'
+                  AND status IN ('RUNNING','CANCELING')
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > ?""",
+                (next_current, total, safe_msg, stamp, job_id, attempt_id, stamp),
+            )
+            if cur.rowcount != 1:
+                raise JobStateConflictError("attempt_conflict")
+            self._event(
+                conn,
+                job_id,
+                "PROGRESS",
+                safe_msg,
+                {"current": next_current, "total": total, "stage": stage[:64]},
+                stamp,
+            )
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            )
+
+    def complete_public_job(
+        self,
+        job_id: str,
+        *,
+        attempt_id: str,
+        snapshot_sha256: str,
+        terminal_status: str,
+        error_code: str | None,
+        error_message: str | None,
+        outcome_uncertain: bool,
+        result_summary: dict[str, Any],
+        run_result: RunResult | None = None,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        if terminal_status not in TERMINAL_JOB_STATUSES:
+            raise JobPayloadError("Invalid terminal_status")
+        if terminal_status == "COMPLETED" and run_result is None:
+            raise JobPayloadError("Completed public job requires run evidence")
+        summary_json = self._json(result_summary, JOB_RESULT_MAX, "result summary")
+        stamp = _job_timestamp(now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+            if (
+                row["execution_mode"] != "public"
+                or row["attempt_id"] != attempt_id
+                or row["snapshot_sha256"] != snapshot_sha256
+                or row["status"] not in {"CLAIMED", "RUNNING", "CANCELING"}
+                or not row["lease_expires_at"]
+                or row["lease_expires_at"] <= stamp
+            ):
+                raise JobStateConflictError("attempt_conflict")
+            if terminal_status == "COMPLETED" and (
+                row["status"] == "CANCELING" or bool(row["cancel_requested"])
+            ):
+                raise JobStateConflictError("attempt_conflict")
+
+            persisted_run_id: str | None = None
+            if run_result is not None:
+                RunRepository._insert_run_in_conn(
+                    conn,
+                    run_result,
+                    has_warnings=bool(run_result.has_warnings),
+                    allow_replace=False,
+                )
+                persisted_run_id = run_result.run_id
+
+            cancel_flag = (
+                1 if terminal_status == "CANCELED" else int(row["cancel_requested"])
+            )
+            cur = conn.execute(
+                """UPDATE jobs SET
+                    status=?,run_id=?,result_json=?,error_code=?,error_message=?,
+                    cancel_requested=?,outcome_uncertain=?,result_origin='cloud_public_executed',
+                    finished_at=?,updated_at=?
+                WHERE job_id=? AND attempt_id=? AND execution_mode='public'
+                  AND status IN ('CLAIMED','RUNNING','CANCELING')
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > ?
+                  AND (? != 'COMPLETED' OR (status != 'CANCELING' AND cancel_requested = 0))""",
+                (
+                    terminal_status,
+                    persisted_run_id,
+                    summary_json,
+                    error_code,
+                    error_message,
+                    cancel_flag,
+                    int(bool(outcome_uncertain)),
+                    stamp,
+                    stamp,
+                    job_id,
+                    attempt_id,
+                    stamp,
+                    terminal_status,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise JobStateConflictError("attempt_conflict")
+            self._event(
+                conn,
+                job_id,
+                terminal_status,
+                f"Public execution {terminal_status.lower()}",
+                {
+                    "attempt_id": attempt_id,
+                    "result_origin": "cloud_public_executed",
+                    "worker": "cloud_public",
+                },
+                stamp,
+            )
+            return self._record(
+                conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            )
+
+    def reconcile_public_leases(self, *, now: datetime | None = None) -> list[str]:
+        """Reap expired active public leases without automatic re-dispatch."""
+        stamp = _job_timestamp(now)
+        transitioned: list[str] = []
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = list(
+                conn.execute(
+                    """SELECT job_id, status, lease_expires_at FROM jobs
+                    WHERE execution_mode='public'
+                      AND status IN ('CLAIMED','RUNNING','CANCELING')
+                    ORDER BY job_id"""
+                )
+            )
+            for row in rows:
+                expires = row["lease_expires_at"]
+                if expires is not None and expires > stamp:
+                    continue
+                if row["status"] == "CANCELING":
+                    target = "CANCELED"
+                    err_code = "public_disconnected_during_cancel"
+                    err_msg = "Public execution lease expired during cancellation"
+                    uncertain = 0
+                else:
+                    target = "FAILED"
+                    err_code = "public_lease_expired_outcome_unknown"
+                    err_msg = "Public execution lease expired; outcome unknown"
+                    uncertain = 1
+                cur = conn.execute(
+                    """UPDATE jobs SET
+                        status=?,error_code=?,error_message=?,outcome_uncertain=?,
+                        result_origin=COALESCE(result_origin,'cloud_public_executed'),
+                        finished_at=?,updated_at=?
+                    WHERE job_id=? AND execution_mode='public'
+                      AND status IN ('CLAIMED','RUNNING','CANCELING')""",
+                    (target, err_code, err_msg, uncertain, stamp, stamp, row["job_id"]),
+                )
+                if cur.rowcount == 1:
+                    self._event(conn, row["job_id"], target, err_msg, now=stamp)
+                    transitioned.append(row["job_id"])
+            return transitioned
+
+    def reconcile_public_jobs(self, *, now: datetime | None = None) -> list[str]:
+        """Transition interrupted public-worker jobs on startup without re-queuing."""
+        stamp = _job_timestamp(now)
+        transitioned: list[str] = []
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = list(
+                conn.execute(
+                    "SELECT job_id, status FROM jobs WHERE execution_mode='public' AND status IN ('CLAIMED','RUNNING','CANCELING') ORDER BY job_id"
+                )
+            )
+            for row in rows:
+                if row["status"] == "CANCELING":
+                    target = "CANCELED"
+                    err_code = "interrupted_by_restart"
+                    err_msg = "Public execution interrupted during cancellation"
+                    uncertain = 0
+                else:
+                    target = "FAILED"
+                    err_code = "interrupted_by_restart"
+                    err_msg = "Public execution job interrupted by restart"
+                    uncertain = 1
+                cur = conn.execute(
+                    """UPDATE jobs SET
+                        status=?,error_code=?,error_message=?,outcome_uncertain=?,
+                        result_origin=COALESCE(result_origin,'cloud_public_executed'),
+                        finished_at=?,updated_at=?
+                    WHERE job_id=? AND execution_mode='public' AND status IN ('CLAIMED','RUNNING','CANCELING')""",
+                    (target, err_code, err_msg, uncertain, stamp, stamp, row["job_id"]),
+                )
+                if cur.rowcount == 1:
+                    self._event(conn, row["job_id"], target, err_msg, now=stamp)
+                    transitioned.append(row["job_id"])
+            return transitioned
 
 
 def initialize_database(db_path: str | Path) -> None:

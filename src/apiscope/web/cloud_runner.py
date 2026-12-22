@@ -65,6 +65,11 @@ from apiscope.planning.approval_service import (
     PlanningApprovalService,
     StalePlanError,
 )
+from apiscope.web.cloud_public import (
+    PublicExecutionConfig,
+    _collection_from_public_snapshot,
+    authorize_public_project_execution,
+)
 from apiscope.web.suite_workspace import _lock as file_lock
 from apiscope.web.suite_workspace import _safe_ref as safe_suite_ref
 
@@ -969,6 +974,7 @@ def serialize_project_job(record: JobRecord) -> dict[str, Any]:
         "progress_total": record.progress_total,
         "progress_message": record.progress_message,
         "cancel_requested": record.cancel_requested,
+        "execution_mode": record.execution_mode or "local",
         "result_origin": record.result_origin,
         "outcome_uncertain": record.outcome_uncertain,
         "run_id": record.run_id,
@@ -992,10 +998,12 @@ class CloudRunnerCoordinator:
         data_root: Path,
         cloud_repo: CloudRepository,
         server_environment: str,
+        public_config: PublicExecutionConfig | None = None,
     ) -> None:
         self.root = data_root
         self.cloud_repo = cloud_repo
         self.server_environment = server_environment
+        self.public_config = public_config or PublicExecutionConfig()
         self._claim_lock = threading.Lock()
 
     def project_workspace(self, project_id: str) -> Path:
@@ -1016,12 +1024,14 @@ class CloudRunnerCoordinator:
         with file_lock(workspace):
             revoked_ids = self.cloud_repo.revoked_runners_for_project(project_id)
             if db_path.is_file():
+                reconcile_at = now or datetime.now(UTC)
                 mgr = DatabaseManager(db_path)
                 try:
                     jrepo = JobRepository(mgr)
                     transitioned = jrepo.reconcile_runner_leases(
-                        revoked_ids, now=now or datetime.now(UTC)
+                        revoked_ids, now=reconcile_at
                     )
+                    transitioned.extend(jrepo.reconcile_public_leases(now=reconcile_at))
                     active_ids = jrepo.active_lease_job_ids()
                 finally:
                     mgr.close()
@@ -1035,14 +1045,41 @@ class CloudRunnerCoordinator:
     def reconcile_startup(self) -> None:
         for project_id in self.cloud_repo.pending_reconciliations():
             self.reconcile_project(project_id)
+        for project in self.cloud_repo.list_all_projects():
+            pid = project["project_id"]
+            workspace = self.project_workspace(pid)
+            db_path = workspace / "history.sqlite"
+            if not db_path.is_file() or workspace.is_symlink():
+                continue
+            with file_lock(workspace):
+                mgr = DatabaseManager(db_path)
+                try:
+                    transitioned = JobRepository(mgr).reconcile_public_jobs()
+                finally:
+                    mgr.close()
+                self.cloud_repo.remove_active_leases_for_jobs(transitioned)
 
-    def _require_local_target_mode(
-        self, project_row: Any
-    ) -> tuple[dict[str, Any], str | None]:
+    def _resolve_execution_target(
+        self,
+        project_row: Any,
+        *,
+        allow_mutation: bool,
+        job_type: str,
+    ) -> tuple[str, str | None]:
         config = json.loads(project_row["config_json"])
-        if config.get("target_mode") != "local":
-            raise HTTPException(403, detail={"code": "public_execution_disabled"})
-        return config, _normalize_target_origin(config.get("target_origin"))
+        mode = config.get("target_mode")
+        if mode == "local":
+            return "local", _normalize_target_origin(config.get("target_origin"))
+        if mode == "public":
+            if not self.public_config.enabled:
+                raise HTTPException(403, detail={"code": "public_execution_disabled"})
+            if job_type == "mutation_campaign" or allow_mutation:
+                raise HTTPException(403, detail={"code": "public_mutation_disabled"})
+            origin = authorize_public_project_execution(
+                project_row, self.cloud_repo, self.public_config
+            )
+            return "public", origin
+        raise HTTPException(403, detail={"code": "public_execution_disabled"})
 
     def _check_user_queue_limit(self, user_id: str) -> None:
         if (
@@ -1062,6 +1099,7 @@ class CloudRunnerCoordinator:
         inputs_snapshot: dict[str, Any],
         execution_target_origin: str | None,
         environment_snapshot: dict[str, Any] | None,
+        execution_mode: str = "local",
     ) -> JobRecord:
         self._check_user_queue_limit(user_id)
         snapshot_sha256 = canonical_fingerprint(inputs_snapshot)
@@ -1094,6 +1132,7 @@ class CloudRunnerCoordinator:
                 inputs_snapshot_json=inputs_json,
                 execution_target_origin=execution_target_origin,
                 environment_snapshot_json=env_json,
+                execution_mode=execution_mode,
                 max_active=MAX_PROJECT_QUEUED_JOBS,
             )
         except JobQueueFullError:
@@ -1113,16 +1152,23 @@ class CloudRunnerCoordinator:
         load_plan_meta_fn: Any,
         input_fingerprints_fn: Any,
     ) -> JobRecord:
-        _, exec_origin = self._require_local_target_mode(project_row)
+        job_kind = "suite_run" if payload.suite_path is not None else "contextual_suite"
+        execution_mode, exec_origin = self._resolve_execution_target(
+            project_row, allow_mutation=payload.allow_mutation, job_type=job_kind
+        )
         env_snap, env_fp, env_name, is_prod = _load_project_env_snapshot(
             workspace, payload.environment_name
         )
-        safety_mode = _authorize_cloud_safety(
-            allow_mutation=payload.allow_mutation,
-            confirm_isolated_env=payload.confirm_isolated_env,
-            environment_name=env_name,
-            is_prod=is_prod,
-            server_env=self.server_environment,
+        safety_mode = (
+            "READ_ONLY"
+            if execution_mode == "public"
+            else _authorize_cloud_safety(
+                allow_mutation=payload.allow_mutation,
+                confirm_isolated_env=payload.confirm_isolated_env,
+                environment_name=env_name,
+                is_prod=is_prod,
+                server_env=self.server_environment,
+            )
         )
         selection_fp = canonical_fingerprint(
             {"module": payload.module, "tags": payload.tags}
@@ -1152,6 +1198,13 @@ class CloudRunnerCoordinator:
                     "source_fingerprints": source_fps,
                     "selection_fingerprint": selection_fp,
                 }
+                if execution_mode == "public":
+                    try:
+                        _collection_from_public_snapshot("suite_run", inputs_snapshot)
+                    except Exception:
+                        raise HTTPException(
+                            422, detail={"code": "public_request_unsupported"}
+                        ) from None
                 return self._enqueue(
                     user_id=project_row["user_id"],
                     workspace=workspace,
@@ -1167,6 +1220,7 @@ class CloudRunnerCoordinator:
                     inputs_snapshot=inputs_snapshot,
                     execution_target_origin=exec_origin,
                     environment_snapshot=env_snap,
+                    execution_mode=execution_mode,
                 )
 
             # Contextual suite: validate plan & compile server-side
@@ -1235,6 +1289,15 @@ class CloudRunnerCoordinator:
                 "source_fingerprints": src_fps,
                 "selection_fingerprint": selection_fp,
             }
+            if execution_mode == "public":
+                try:
+                    _collection_from_public_snapshot(
+                        "contextual_suite", inputs_snapshot
+                    )
+                except Exception:
+                    raise HTTPException(
+                        422, detail={"code": "public_request_unsupported"}
+                    ) from None
             return self._enqueue(
                 user_id=project_row["user_id"],
                 workspace=workspace,
@@ -1251,6 +1314,7 @@ class CloudRunnerCoordinator:
                 inputs_snapshot=inputs_snapshot,
                 execution_target_origin=exec_origin,
                 environment_snapshot=env_snap,
+                execution_mode=execution_mode,
             )
 
     def enqueue_manual_lab(
@@ -1260,17 +1324,23 @@ class CloudRunnerCoordinator:
         workspace: Path,
         payload: ManualLabJobEnqueueRequest,
     ) -> JobRecord:
-        _, exec_origin = self._require_local_target_mode(project_row)
+        execution_mode, exec_origin = self._resolve_execution_target(
+            project_row, allow_mutation=payload.allow_mutation, job_type="manual_lab"
+        )
         clean_def = _validate_manual_definition(payload.definition)
         env_snap, env_fp, env_name, is_prod = _load_project_env_snapshot(
             workspace, payload.environment_name
         )
-        safety_mode = _authorize_cloud_safety(
-            allow_mutation=payload.allow_mutation,
-            confirm_isolated_env=payload.confirm_isolated_env,
-            environment_name=env_name,
-            is_prod=is_prod,
-            server_env=self.server_environment,
+        safety_mode = (
+            "READ_ONLY"
+            if execution_mode == "public"
+            else _authorize_cloud_safety(
+                allow_mutation=payload.allow_mutation,
+                confirm_isolated_env=payload.confirm_isolated_env,
+                environment_name=env_name,
+                is_prod=is_prod,
+                server_env=self.server_environment,
+            )
         )
         req = clean_def["request"]
         timeout_s = max(
@@ -1288,6 +1358,13 @@ class CloudRunnerCoordinator:
             "source_fingerprints": {},
             "selection_fingerprint": canonical_fingerprint(clean_def),
         }
+        if execution_mode == "public":
+            try:
+                _collection_from_public_snapshot("manual_lab", inputs_snapshot)
+            except Exception:
+                raise HTTPException(
+                    422, detail={"code": "public_request_unsupported"}
+                ) from None
         with file_lock(workspace):
             return self._enqueue(
                 user_id=project_row["user_id"],
@@ -1302,6 +1379,7 @@ class CloudRunnerCoordinator:
                 inputs_snapshot=inputs_snapshot,
                 execution_target_origin=exec_origin,
                 environment_snapshot=env_snap,
+                execution_mode=execution_mode,
             )
 
     def enqueue_mutation(
@@ -1311,7 +1389,11 @@ class CloudRunnerCoordinator:
         workspace: Path,
         payload: MutationJobEnqueueRequest,
     ) -> JobRecord:
-        _, exec_origin = self._require_local_target_mode(project_row)
+        _, exec_origin = self._resolve_execution_target(
+            project_row,
+            allow_mutation=payload.allow_mutation,
+            job_type="mutation_campaign",
+        )
         env_snap, env_fp, env_name, is_prod = _load_project_env_snapshot(
             workspace, payload.environment_name
         )

@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -2208,6 +2210,29 @@ def test_b01_b02_b03_cloud_runner_regressions(tmp_path, monkeypatch):
     bom_run_id = cloud_client.get(
         f"/api/projects/{pid}/jobs/{j_bom.json()['job_id']}"
     ).json()["run_id"]
+    run_detail = cloud_client.get(f"/api/projects/{pid}/runs/{bom_run_id}")
+    assert run_detail.status_code == 200
+    assert "suites/bom_main.yaml" in run_detail.json()["source_fingerprints"]
+    assert (
+        cloud_client.get(
+            f"/api/projects/{pid}/runs/{bom_run_id}/cases/definition?case_index=0"
+        ).status_code
+        == 200
+    )
+    mutation_report_id = cloud_client.get(
+        f"/api/projects/{pid}/jobs/{j_mut.json()['job_id']}"
+    ).json()["mutation_report_id"]
+    targets = cloud_client.get(
+        f"/api/projects/{pid}/mutation-reports/{mutation_report_id}/targets"
+    )
+    assert targets.status_code == 200
+    assert len(targets.json()["targets"]) <= 200
+    assert (
+        cloud_client.get(
+            f"/api/projects/{pid}/jobs/{j_bom.json()['job_id']}/events?after_event_id=0&limit=3"
+        ).status_code
+        == 200
+    )
     with sqlite3.connect(hist_db) as conn:
         fps_json = conn.execute(
             "SELECT source_fingerprints_json FROM runs WHERE run_id=?",
@@ -2216,3 +2241,517 @@ def test_b01_b02_b03_cloud_runner_regressions(tmp_path, monkeypatch):
     fps = json.loads(fps_json)
     assert fps["suites/bom_main.yaml"] == hashlib.sha256(main_bytes).hexdigest()
     assert fps["suites/cases/bom_case.yaml"] == hashlib.sha256(ref_bytes).hexdigest()
+
+
+def test_authorized_public_worker_executes_readonly_job_with_mock_transport(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("APISCOPE_CLOUD_PUBLIC_EXECUTION_ENABLED", "true")
+    admin_token = "public-admin-token-" + "x" * 40
+    monkeypatch.setenv("APISCOPE_CLOUD_ADMIN_TOKEN", admin_token)
+    monkeypatch.delenv("APISCOPE_CLOUD_PUBLIC_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("APISCOPE_CLOUD_PUBLIC_ALLOWED_PROJECTS", raising=False)
+    from apiscope.web import cloud
+
+    observed = []
+
+    def target(request: httpx.Request) -> httpx.Response:
+        observed.append((request.method, str(request.url)))
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(
+        cloud,
+        "build_public_transport",
+        lambda _origin: httpx.MockTransport(target),
+    )
+    monkeypatch.setenv("APISCOPE_CSRF_SECRET", "public-worker-test-secret-" + "x" * 32)
+    cfg = load_config(
+        overrides={
+            "deployment_mode": "cloud",
+            "host": "0.0.0.0",
+            "data_root": str(tmp_path / "cloud-data"),
+        }
+    )
+    with TestClient(
+        create_web_app(app_config=cfg), base_url="https://testserver"
+    ) as client:
+        csrf = _register_and_login(client, "public-worker@example.com")
+        project_id = _create_local_project(
+            client,
+            csrf,
+            name="Public target",
+            target_mode="public",
+            target_origin="https://api.example.test",
+        )
+        headers = {"X-CSRF-Token": csrf}
+        denied = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/public.yaml"},
+            headers=headers,
+        )
+        assert denied.status_code == 403
+        assert (
+            client.post(
+                f"/api/admin/projects/{project_id}/public-origin",
+                json={"origin": "https://api.example.test"},
+                headers={"X-ApiScope-Admin-Token": "bad"},
+            ).status_code
+            == 403
+        )
+        bound = client.post(
+            f"/api/admin/projects/{project_id}/public-origin",
+            json={"origin": "https://api.example.test"},
+            headers={"X-ApiScope-Admin-Token": admin_token},
+        )
+        assert bound.status_code == 200
+        created = client.post(
+            f"/api/projects/{project_id}/suites",
+            json={
+                "suite_path": "suites/public.yaml",
+                "name": "Public",
+                "module": "public",
+            },
+            headers=headers,
+        )
+        assert created.status_code == 201
+        written = client.put(
+            f"/api/projects/{project_id}/suites/tests",
+            json={
+                "suite_path": "suites/public.yaml",
+                "expected_suite_hash": created.json()["suite_hash"],
+                "confirm_assertions": True,
+                "test": {
+                    "name": "read health",
+                    "module": "public",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://api.example.test/health",
+                    },
+                    "assertions": [{"type": "status", "equals": 200}],
+                },
+            },
+            headers=headers,
+        )
+        assert written.status_code == 200
+        queued = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/public.yaml", "timeout_seconds": 10},
+            headers=headers,
+        )
+        assert queued.status_code == 202
+        job_id = queued.json()["job_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = client.get(f"/api/projects/{project_id}/jobs/{job_id}").json()[
+                "status"
+            ]
+            if status in {"COMPLETED", "FAILED", "CANCELED"}:
+                break
+            time.sleep(0.02)
+        job = client.get(f"/api/projects/{project_id}/jobs/{job_id}").json()
+        assert job["status"] == "COMPLETED", job
+        assert job["result_origin"] == "cloud_public_executed"
+        assert job["execution_mode"] == "public"
+        run_data = client.get(f"/api/projects/{project_id}/runs/{job['run_id']}").json()
+        assert observed == [("GET", "https://api.example.test/health")], [
+            (case["status"], case.get("error_message"), case.get("url"))
+            for case in run_data["results"]
+        ]
+        client.app.state.cloud_public_worker.stop()
+        queued_again = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/public.yaml", "timeout_seconds": 10},
+            headers=headers,
+        )
+        assert queued_again.status_code == 202
+        revoked = client.post(
+            f"/api/admin/projects/{project_id}/public-origin/revoke",
+            json={"origin": "https://api.example.test"},
+            headers={"X-ApiScope-Admin-Token": admin_token},
+        )
+        assert revoked.status_code == 200
+        canceled = client.get(
+            f"/api/projects/{project_id}/jobs/{queued_again.json()['job_id']}"
+        ).json()
+        assert canceled["status"] == "CANCELED"
+
+
+def test_b22_public_generated_and_contextual_suites_plus_f01_f02_lifecycle(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    monkeypatch.setenv("APISCOPE_CLOUD_PUBLIC_EXECUTION_ENABLED", "true")
+    admin_token = "public-audit-admin-" + "x" * 32
+    monkeypatch.setenv("APISCOPE_CLOUD_ADMIN_TOKEN", admin_token)
+    monkeypatch.delenv("APISCOPE_CLOUD_PUBLIC_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("APISCOPE_CLOUD_PUBLIC_ALLOWED_PROJECTS", raising=False)
+    monkeypatch.setenv("APISCOPE_CSRF_SECRET", "public-audit-secret-" + "x" * 32)
+    from apiscope.data.connection import DatabaseManager
+    from apiscope.data.repositories import JobRepository, JobStateConflictError
+    from apiscope.web import cloud
+
+    dispatched: list[tuple[str, str, dict[str, str]]] = []
+    slow_gate = threading.Event()
+    in_step1 = threading.Event()
+
+    def target(request: httpx.Request) -> httpx.Response:
+        dispatched.append(
+            (
+                request.method,
+                str(request.url),
+                {k.lower(): v for k, v in request.headers.items()},
+            )
+        )
+        if request.url.path == "/redirect-step":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://api.example.test/leaked?token=abc",
+                    "Set-Cookie": "session=public_secret; Path=/",
+                },
+            )
+        if request.url.path == "/slow-step-1":
+            in_step1.set()
+            slow_gate.wait(timeout=3.0)
+            return httpx.Response(200, json={"step": 1})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(
+        cloud,
+        "build_public_transport",
+        lambda _origin: httpx.MockTransport(target),
+    )
+    data_root = tmp_path / "cloud-data"
+    cfg = load_config(
+        overrides={
+            "deployment_mode": "cloud",
+            "host": "0.0.0.0",
+            "data_root": str(data_root),
+        }
+    )
+    with TestClient(
+        create_web_app(app_config=cfg), base_url="https://testserver"
+    ) as client:
+        csrf = _register_and_login(client, "public-audit@example.com")
+        project_id = _create_local_project(
+            client,
+            csrf,
+            name="Public Audit Target",
+            target_mode="public",
+            target_origin="https://api.example.test",
+        )
+        headers = {"X-CSRF-Token": csrf}
+        assert (
+            client.post(
+                f"/api/admin/projects/{project_id}/public-origin",
+                json={"origin": "https://api.example.test"},
+                headers={"X-ApiScope-Admin-Token": admin_token},
+            ).status_code
+            == 200
+        )
+
+        # 1. Read-only GET spec -> deterministic generation uses {{base_url}}/health
+        ro_spec = (
+            "openapi: 3.0.0\ninfo: {title: PublicRead, version: '1'}\n"
+            "paths:\n  /health:\n    get:\n      responses:\n        '200': {description: ok}\n"
+        )
+        assert (
+            client.put(
+                f"/api/projects/{project_id}/specification",
+                json={"content": ro_spec},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        gen = client.post(
+            f"/api/projects/{project_id}/suites/generate",
+            json={
+                "suite_path": "suites/det.yaml",
+                "overwrite": True,
+                "ai_opt_in": False,
+            },
+            headers=headers,
+        )
+        assert gen.status_code == 201
+        det_detail = client.get(
+            f"/api/projects/{project_id}/suites/detail?suite_path=suites/det.yaml"
+        ).json()
+        # Filter out unsupported negative tests synthesized for GET /health if any,
+        # OR verify positive generated test executes cleanly with {{base_url}}.
+        ro_positive = [
+            t
+            for t in det_detail["tests"]
+            if str(t["request"]["method"]).upper() == "GET"
+            and not t["request"].get("params")
+            and "positive" in t.get("tags", [])
+        ]
+        assert ro_positive
+        created_ro = client.post(
+            f"/api/projects/{project_id}/suites",
+            json={
+                "suite_path": "suites/det-ro.yaml",
+                "name": "Generated RO",
+                "module": ro_positive[0]["module"],
+            },
+            headers=headers,
+        )
+        assert created_ro.status_code == 201
+        client.put(
+            f"/api/projects/{project_id}/suites/tests",
+            json={
+                "suite_path": "suites/det-ro.yaml",
+                "expected_suite_hash": created_ro.json()["suite_hash"],
+                "confirm_assertions": True,
+                "test": {
+                    "name": ro_positive[0]["name"],
+                    "module": ro_positive[0]["module"],
+                    "request": {
+                        "method": "GET",
+                        "url": ro_positive[0]["request"]["url"],
+                    },
+                    "assertions": [{"type": "status", "equals": 200}],
+                },
+            },
+            headers=headers,
+        )
+        q_det = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/det-ro.yaml", "timeout_seconds": 10},
+            headers=headers,
+        )
+        assert q_det.status_code == 202
+        det_job_id = q_det.json()["job_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if client.get(f"/api/projects/{project_id}/jobs/{det_job_id}").json()[
+                "status"
+            ] in {"COMPLETED", "FAILED", "CANCELED"}:
+                break
+            time.sleep(0.02)
+        det_job = client.get(f"/api/projects/{project_id}/jobs/{det_job_id}").json()
+        assert det_job["status"] == "COMPLETED", det_job
+        assert any(u == "https://api.example.test/health" for _, u, _ in dispatched)
+
+        # 2. Contextual compilation with {{base_url}} executes end-to-end
+        dispatched.clear()
+        plan = client.post(
+            f"/api/projects/{project_id}/plans",
+            json={"ai_opt_in": False},
+            headers=headers,
+        )
+        assert plan.status_code == 200
+        first_scn = next(
+            s
+            for s in plan.json()["scenarios"]
+            if all(st["method"].upper() == "GET" for st in s["steps"])
+        )
+        approved = client.post(
+            f"/api/projects/{project_id}/plans/approve",
+            json={
+                "plan_id": plan.json()["plan_id"],
+                "expected_plan_hash": plan.json()["plan_hash"],
+                "scenario_ids": [first_scn["scenario_id"]],
+            },
+            headers=headers,
+        )
+        assert approved.status_code == 200
+        plan_detail = client.get(
+            f"/api/projects/{project_id}/plans/{plan.json()['plan_id']}"
+        ).json()
+        q_ctx = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={
+                "plan_id": plan.json()["plan_id"],
+                "expected_plan_hash": plan_detail["plan_hash"],
+                "timeout_seconds": 10,
+            },
+            headers=headers,
+        )
+        assert q_ctx.status_code == 202, q_ctx.json()
+        ctx_id = q_ctx.json()["job_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if client.get(f"/api/projects/{project_id}/jobs/{ctx_id}").json()[
+                "status"
+            ] in {"COMPLETED", "FAILED", "CANCELED"}:
+                break
+            time.sleep(0.02)
+        ctx_job = client.get(f"/api/projects/{project_id}/jobs/{ctx_id}").json()
+        assert ctx_job["status"] == "COMPLETED", ctx_job
+        assert any(u == "https://api.example.test/health" for _, u, _ in dispatched)
+
+        # 3. Full RuleBasedGenerator suite with unsupported negative/POST tests is rejected cleanly (never silent partial/empty COMPLETED)
+        q_unsupported = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/det.yaml", "timeout_seconds": 10},
+            headers=headers,
+        )
+        if any(
+            str(t["request"]["method"]).upper() not in {"GET", "HEAD", "OPTIONS"}
+            or bool(t["request"].get("params"))
+            for t in det_detail["tests"]
+        ):
+            assert q_unsupported.status_code == 422
+            assert (
+                q_unsupported.json()["detail"]["code"] == "public_request_unsupported"
+            )
+
+        # 4. B22-F01 redirect + cookie forwarding blocked end-to-end
+        dispatched.clear()
+        s_redir = client.post(
+            f"/api/projects/{project_id}/suites",
+            json={
+                "suite_path": "suites/redir-cookie.yaml",
+                "name": "RedirCookie",
+                "module": "public",
+            },
+            headers=headers,
+        )
+        assert s_redir.status_code == 201
+        r1 = client.put(
+            f"/api/projects/{project_id}/suites/tests",
+            json={
+                "suite_path": "suites/redir-cookie.yaml",
+                "expected_suite_hash": s_redir.json()["suite_hash"],
+                "confirm_assertions": True,
+                "test": {
+                    "name": "redirect and set cookie",
+                    "module": "public",
+                    "request": {
+                        "method": "GET",
+                        "url": "{{base_url}}/redirect-step",
+                    },
+                    "assertions": [{"type": "status", "equals": 302}],
+                },
+            },
+            headers=headers,
+        )
+        assert r1.status_code == 200
+        r2 = client.put(
+            f"/api/projects/{project_id}/suites/tests",
+            json={
+                "suite_path": "suites/redir-cookie.yaml",
+                "expected_suite_hash": r1.json()["suite_hash"],
+                "confirm_assertions": True,
+                "test": {
+                    "name": "follow up request",
+                    "module": "public",
+                    "request": {
+                        "method": "GET",
+                        "url": "{{base_url}}/follow-up",
+                    },
+                    "assertions": [{"type": "status", "equals": 200}],
+                },
+            },
+            headers=headers,
+        )
+        assert r2.status_code == 200
+        q_rc = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/redir-cookie.yaml", "timeout_seconds": 10},
+            headers=headers,
+        )
+        assert q_rc.status_code == 202
+        rc_id = q_rc.json()["job_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if client.get(f"/api/projects/{project_id}/jobs/{rc_id}").json()[
+                "status"
+            ] in {"COMPLETED", "FAILED", "CANCELED"}:
+                break
+            time.sleep(0.02)
+        assert (
+            client.get(f"/api/projects/{project_id}/jobs/{rc_id}").json()["status"]
+            == "COMPLETED"
+        )
+        assert [u for _, u, _ in dispatched] == [
+            "https://api.example.test/redirect-step",
+            "https://api.example.test/follow-up",
+        ]
+        assert all("cookie" not in hdrs for _, _, hdrs in dispatched)
+
+        # 5. B22-F02 heartbeat failure stops subsequent requests and cleans active leases
+        dispatched.clear()
+        in_step1.clear()
+        slow_gate.clear()
+        s_hb = client.post(
+            f"/api/projects/{project_id}/suites",
+            json={
+                "suite_path": "suites/hb-stop.yaml",
+                "name": "HbStop",
+                "module": "public",
+            },
+            headers=headers,
+        )
+        assert s_hb.status_code == 201
+        h1 = client.put(
+            f"/api/projects/{project_id}/suites/tests",
+            json={
+                "suite_path": "suites/hb-stop.yaml",
+                "expected_suite_hash": s_hb.json()["suite_hash"],
+                "confirm_assertions": True,
+                "test": {
+                    "name": "slow step 1",
+                    "module": "public",
+                    "request": {"method": "GET", "url": "{{base_url}}/slow-step-1"},
+                    "assertions": [{"type": "status", "equals": 200}],
+                },
+            },
+            headers=headers,
+        )
+        h2 = client.put(
+            f"/api/projects/{project_id}/suites/tests",
+            json={
+                "suite_path": "suites/hb-stop.yaml",
+                "expected_suite_hash": h1.json()["suite_hash"],
+                "confirm_assertions": True,
+                "test": {
+                    "name": "step 2 should not run",
+                    "module": "public",
+                    "request": {"method": "GET", "url": "{{base_url}}/step-2"},
+                    "assertions": [{"type": "status", "equals": 200}],
+                },
+            },
+            headers=headers,
+        )
+        assert h2.status_code == 200
+
+        client.app.state.cloud_public_worker.heartbeat_interval_s = 0.05
+
+        def fail_hb(_self, *_args, **_kwargs):
+            raise JobStateConflictError("attempt_conflict")
+
+        monkeypatch.setattr(JobRepository, "heartbeat_public_job", fail_hb)
+        q_hb = client.post(
+            f"/api/projects/{project_id}/jobs/suite",
+            json={"suite_path": "suites/hb-stop.yaml", "timeout_seconds": 10},
+            headers=headers,
+        )
+        assert q_hb.status_code == 202
+        hb_job_id = q_hb.json()["job_id"]
+        assert in_step1.wait(timeout=3.0)
+        time.sleep(0.15)
+        slow_gate.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if client.get(f"/api/projects/{project_id}/jobs/{hb_job_id}").json()[
+                "status"
+            ] in {"COMPLETED", "FAILED", "CANCELED"}:
+                break
+            time.sleep(0.02)
+        hb_job = client.get(f"/api/projects/{project_id}/jobs/{hb_job_id}").json()
+        assert hb_job["status"] == "FAILED"
+        assert hb_job["error_code"] == "public_lease_lost"
+        assert hb_job["outcome_uncertain"] is True
+        assert all(u != "https://api.example.test/step-2" for _, u, _ in dispatched)
+
+        mgr = DatabaseManager(data_root / "cloud.db")
+        try:
+            with mgr.connection() as conn:
+                lease_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM cloud_active_leases"
+                ).fetchone()[0]
+                assert lease_cnt == 0
+        finally:
+            mgr.close()

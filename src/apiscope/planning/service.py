@@ -58,6 +58,7 @@ class TestPlanningService:
         api_key: str | None = None,
         model_name: str | None = None,
         budget: AIBudgetConfig | None = None,
+        llm_config: LLMConfig | None = None,
     ) -> TestPlan:
         """Generate comprehensive TestPlan from contract and intelligence.
 
@@ -146,20 +147,22 @@ class TestPlanningService:
         # Step 4: Optional Gemini AI Planning
         ai_usage = AIUsageRecord()
         if enable_ai:
-            if api_key is not None and not api_key.strip():
-                llm_config = LLMConfig(
+            if llm_config is not None:
+                resolved_llm_config = llm_config
+            elif api_key is not None and not api_key.strip():
+                resolved_llm_config = LLMConfig(
                     provider=provider_type or "gemini",
                     api_key="",
                     model=model_name or "",
                 )
             else:
-                llm_config = LLMConfig.from_env(
+                resolved_llm_config = LLMConfig.from_env(
                     provider=provider_type,
                     api_key=api_key,
                     model=model_name,
                 )
             ai_planner = GeminiTestPlanner(
-                config=llm_config,
+                config=resolved_llm_config,
                 budget=budget,
                 cache=self.cache,
             )

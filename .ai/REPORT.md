@@ -1,3 +1,19 @@
+# 2026-12-22 — Phase 4B B2.2 Final Audit & Directed Corrections (B22-F01–F04)
+- Completed independent acceptance audit and resolved B22-F01 through B22-F04 across `src/apiscope/web/cloud_public.py`, `src/apiscope/web/cloud_runner.py`, `src/apiscope/web/cloud.py`, `src/apiscope/data/repositories.py`, `src/apiscope/generators/ai_generator.py`, `src/apiscope/planning/service.py`, and `src/apiscope/planning/ai_planner.py`.
+- Redirects are disabled (`follow_redirects=False`) and cookies are stripped/blocked at both `_PublicRequestExecutor` and `_PublicPolicyTransport` boundaries in public mode; public lease expiry/cancellation/result-evidence invariants are enforced atomically; `{{base_url}}` and compiled empty GET bodies execute safely; cloud AI accounting charges once via startup-frozen `LLMConfig` and isolated caches.
+- Consolidated 9-file B2.2 gate (with directed F01–F04 regressions) plus shared AI/planning unit tests, scoped Ruff lint/format, `compileall`, and CRLF-aware `git diff --check` verified after final edits. Public cloud execution remains disabled by default; cumulative B2.2 review archive created outside the repository with verified SHA-256 and worktree parity.
+
+# 2026-12-22 — B2.2 implementation completion
+- Retained and integrated AGY public execution schema/repository/worker/authorization components with Codex C1/C2 changes; added exact-origin admin binding/revocation and worker lifecycle wiring.
+- Public mode defaults off; public requests are read-only, credential-free, single-origin and IP-pinned at connect time. Public/local claims are isolated; cancellation, restart uncertainty and atomic evidence persistence are implemented.
+- Consolidated focused cloud/B1/B2/analysis/public gate: **125 passed**; scoped Ruff, format, compileall and diff checks passed.
+- Final cumulative review archive: `E:\APIScope\ApiScope-Phase-4B-B2.2-Review-20261222-140018.zip`; includes all changed/new files, cumulative diff and SHA-256 manifest, with integrity and worktree parity verified. No commit or push.
+# 2026-12-22 — B2.2 recovery continuation (partial)
+- Added project case-definition and mutation-target list APIs, plus explicit AI opt-in fields for project suite generation and plan creation.
+- AI configuration is captured at cloud app startup; deterministic fallback/status is returned, generated tests remain proposed, and suite generation uses the shared AdvisorBudget reservation.
+- Consolidated existing cloud/B1/B2 focused gate: **108 passed**; scoped Ruff, format, compileall and diff checks passed.
+- B2.2 remains incomplete: AI work still runs under workspace locks, AI-specific mocked/isolation/accounting tests and per-user/project quotas are missing, and public execution remains safely disabled pending IP-pinned connection-time transport.
+- No final B2.2 archive or acceptance claim; branch/HEAD preserved and changes remain uncommitted.
 # 2026-12-22 — Phase 4B Final B1/B2 Audit Corrections (B-01–B-04)
 - Fixed B-01 (`cloud_runner.py`), B-02 (`definitions/environment.py`, `cloud.py`, `cloud_runner.py`, `apiscope_agent/secrets.py`), B-03 (`cloud_runner.py`, `apiscope_agent/snapshot.py`, `executor.py`, `sanitizer.py`), and B-04 (`apiscope_agent/executor.py`) on `feat/v1-projects-local-runner` (`397fceedf13c34b1cb40bff2d38ae89830bbd9a8`).
 - Added directed B-01–B-04 regressions in `tests/integration/test_cloud_runner_b2.py`, `ApiScope-agent/tests/test_secrets.py`, `ApiScope-agent/tests/test_snapshots.py`, and `ApiScope-agent/tests/test_runner_lifecycle.py`.
