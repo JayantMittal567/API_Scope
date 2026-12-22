@@ -51,7 +51,7 @@ class TestPlanningService:
         self,
         spec_path: str | Path | None = None,
         contract_path: str | Path | None = None,
-        intelligence_path: str | Path | None = None,
+        intelligence_path: str | Path | ProjectIntelligenceReport | None = None,
         repo_path: str | Path | None = None,
         enable_ai: bool = False,
         provider_type: str = "gemini",
@@ -123,7 +123,9 @@ class TestPlanningService:
 
         # Step 2: Load Project Intelligence if available
         intel_report: ProjectIntelligenceReport | None = None
-        if intelligence_path is not None:
+        if isinstance(intelligence_path, ProjectIntelligenceReport):
+            intel_report = intelligence_path
+        elif intelligence_path is not None:
             i_p = Path(intelligence_path)
             if not i_p.exists():
                 raise DefinitionError(
@@ -186,12 +188,17 @@ class TestPlanningService:
 
         plan_id = f"plan_{uuid4().hex}"
 
+        intel_ref = (
+            ""
+            if isinstance(intelligence_path, ProjectIntelligenceReport)
+            else str(intelligence_path or "")
+        )
         return TestPlan(
             plan_id=plan_id,
             title=contract.title,
             version=contract.version,
             contract_ref=str(spec_path or contract_path or ""),
-            intelligence_ref=str(intelligence_path or ""),
+            intelligence_ref=intel_ref,
             summary=summary,
             scenarios=scenarios,
             missing_prerequisites=missing_prereqs,

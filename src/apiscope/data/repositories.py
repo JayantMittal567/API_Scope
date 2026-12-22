@@ -1079,6 +1079,110 @@ class SessionRepository:
             conn.execute("DELETE FROM web_sessions WHERE token_hash=?", (token_hash,))
 
 
+class CloudRepository:
+    """Project-bound cloud account persistence; legacy rows are never adopted."""
+
+    def __init__(self, db_manager: DatabaseManager) -> None:
+        self.db = db_manager
+        with self.db.connection() as conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS cloud_users (
+                    user_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE, salt BLOB NOT NULL, password_hash BLOB NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cloud_sessions (
+                    token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES cloud_users(user_id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cloud_projects (
+                    project_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES cloud_users(user_id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+            """)
+
+    def create_user(
+        self,
+        user_id: str,
+        display_name: str,
+        email: str,
+        salt: bytes,
+        digest: bytes,
+        now: str,
+    ) -> bool:
+        with self.db.connection() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO cloud_users VALUES (?, ?, ?, ?, ?, ?)",
+                    (user_id, display_name, email, salt, digest, now),
+                )
+            except sqlite3.IntegrityError:
+                return False
+        return True
+
+    def user_by_email(self, email: str) -> sqlite3.Row | None:
+        with self.db.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM cloud_users WHERE email=?", (email,)
+            ).fetchone()
+
+    def user_for_session(self, digest: str, now: str) -> sqlite3.Row | None:
+        with self.db.connection() as conn:
+            return conn.execute(
+                "SELECT u.* FROM cloud_users u JOIN cloud_sessions s USING(user_id) WHERE s.token_hash=? AND s.expires_at>?",
+                (digest, now),
+            ).fetchone()
+
+    def create_cloud_session(
+        self, digest: str, user_id: str, created: str, expires: str
+    ) -> None:
+        with self.db.connection() as conn:
+            conn.execute("DELETE FROM cloud_sessions WHERE expires_at<=?", (created,))
+            conn.execute(
+                "INSERT INTO cloud_sessions VALUES (?, ?, ?, ?)",
+                (digest, user_id, created, expires),
+            )
+
+    def revoke_cloud_session(self, digest: str) -> None:
+        with self.db.connection() as conn:
+            conn.execute("DELETE FROM cloud_sessions WHERE token_hash=?", (digest,))
+
+    def create_project(
+        self, project_id: str, user_id: str, name: str, config_json: str, now: str
+    ) -> None:
+        with self.db.connection() as conn:
+            conn.execute(
+                "INSERT INTO cloud_projects VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, user_id, name, config_json, now, now),
+            )
+
+    def projects(self, user_id: str) -> list[sqlite3.Row]:
+        with self.db.connection() as conn:
+            return list(
+                conn.execute(
+                    "SELECT * FROM cloud_projects WHERE user_id=? ORDER BY created_at",
+                    (user_id,),
+                )
+            )
+
+    def project(self, project_id: str, user_id: str) -> sqlite3.Row | None:
+        with self.db.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM cloud_projects WHERE project_id=? AND user_id=?",
+                (project_id, user_id),
+            ).fetchone()
+
+    def update_project(
+        self, project_id: str, user_id: str, name: str, config_json: str, now: str
+    ) -> bool:
+        with self.db.connection() as conn:
+            cur = conn.execute(
+                "UPDATE cloud_projects SET name=?, config_json=?, updated_at=? WHERE project_id=? AND user_id=?",
+                (name, config_json, now, project_id, user_id),
+            )
+            return cur.rowcount == 1
+
+
 class JobRepository:
     """Transactional SQLite persistence for asynchronous job state and events."""
 

@@ -48,6 +48,7 @@ from apiscope.analysis.zombie_service import (
     load_access_log,
 )
 from apiscope.core.config import AppConfig
+from apiscope.core.config import load_config as load_app_config
 from apiscope.core.exceptions import (
     ApiScopeError,
     ConfigurationError,
@@ -241,6 +242,17 @@ def create_web_app(
         Configured FastAPI application instance.
     """
     cfg = config or DashboardConfig()
+    if app_config is None:
+        raw_mode = os.getenv("APISCOPE_MODE", "local").strip().lower()
+        if raw_mode != "local":
+            app_config = load_app_config()
+    if app_config is not None:
+        if app_config.deployment_mode not in {"local", "cloud"}:
+            raise ConfigurationError("APISCOPE_MODE must be local or cloud.")
+        if app_config.deployment_mode == "cloud":
+            from apiscope.web.cloud import create_cloud_app
+
+            return create_cloud_app(app_config)
     explicit_csrf_secret = os.getenv("APISCOPE_CSRF_SECRET")
     if explicit_csrf_secret is None:
         explicit_csrf_secret = cfg.csrf_secret

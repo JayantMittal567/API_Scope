@@ -30,6 +30,8 @@ class AppConfig:
     environment: str = "development"
     host: str = "127.0.0.1"
     port: int = 8080
+    deployment_mode: str = "local"
+    data_root: str = ".apiscope/cloud"
 
 
 def _parse_timeout(value: Any) -> float:
@@ -158,6 +160,25 @@ def load_config(
     port_raw = overrides.get("port", os.getenv("APISCOPE_PORT", 8080))
     port = _parse_port(port_raw)
 
+    deployment_mode = (
+        str(overrides.get("deployment_mode", os.getenv("APISCOPE_MODE", "local")))
+        .strip()
+        .lower()
+    )
+    if deployment_mode not in {"local", "cloud"}:
+        raise ConfigurationError("APISCOPE_MODE must be local or cloud.")
+    data_root = str(
+        overrides.get("data_root", os.getenv("APISCOPE_DATA_ROOT", ".apiscope/cloud"))
+    ).strip()
+    if not data_root:
+        raise ConfigurationError("APISCOPE_DATA_ROOT cannot be empty.")
+    if deployment_mode == "cloud" and (
+        host in {"127.0.0.1", "localhost", "::1"} or not Path(data_root).is_absolute()
+    ):
+        raise ConfigurationError(
+            "Cloud mode requires a non-loopback bind and absolute persistent APISCOPE_DATA_ROOT."
+        )
+
     return AppConfig(
         app_name=app_name,
         app_version=app_version,
@@ -168,6 +189,8 @@ def load_config(
         environment=environment,
         host=host,
         port=port,
+        deployment_mode=deployment_mode,
+        data_root=data_root,
     )
 
 

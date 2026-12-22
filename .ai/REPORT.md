@@ -1,3 +1,14 @@
+# 2026-12-22 — Phase 4B B1 Final Targeted Corrections (R01–R04)
+- R01–R04 fixed: `create_web_app()` honors `APISCOPE_MODE=cloud` without `app_config` and fails closed on invalid/loopback config; `custom_positive` preserves `first_expected_status` while unsupported invariant types emit explicit limitations; `parse_openapi_spec` shares one aggregate `$ref` expansion budget; malformed `Origin`/`target_origin` URLs return sanitized `403`/`422`.
+- Focused affected B1 gate (12 files): **162 passed**; scoped Ruff check/format and CRLF-aware diff check passed (full suite deferred to B3).
+- Final cumulative B1 archive path and SHA-256 recorded in the completion response; changes remain unstaged on `feat/v1-projects-local-runner`.
+
+# 2026-12-22 — Phase 4B B1 Audit & Repair Batch
+- Fixed B1-F01–F07 and workspace/resource bounds across `web/cloud.py`, `web/suite_workspace.py`, `generators/openapi_importer.py`, `generators/project_profile.py`, `intelligence/models.py`, `planning/service.py`, `planning/deterministic_planner.py`, and `tests/integration/test_cloud_foundation.py`.
+- Enforced single-arg logout CSRF + strict Origin checks across all mutating endpoints (including `POST /plans`), project-bound HMAC suite revisions, immutable spec/profile plan creation binding, atomic non-destructive `suites/generate` conflict checks, sanitized validation errors with `no-store`/`nosniff` and body caps, and explicit `ProjectProfile -> ProjectIntelligenceReport` planning with context scenarios and limitations.
+- Consolidated affected test gate: **158 passed** (cloud foundation, auth, CSRF, suite workspace, planning approvals/service, OpenAPI importer, project profile/intelligence, repositories); scoped Ruff/format, compileall, and CRLF-aware diff checks passed (full suite reserved for B3).
+- Verified cumulative review archive path, inventory, parity, and SHA-256 are recorded in the completion response; changes remain unstaged on `feat/v1-projects-local-runner`.
+
 # 2026-12-21 — A7 Final AGY Repair Batch
 - Completed remaining A7/AGY repairs across `core/advisor_budget.py`, `generators/ai_generator.py`, `analysis/deep_advisor.py`, `analysis/assistant_service.py`, and `tests/unit/test_a7_deep_advisor.py`: rolling-window folding with single-fold guard on expired unsettled entries, independent per-reservation cancellation, frozen startup budget enforcement, `QuotaFailure` violation/mixed-tool-part rejection, finite non-shortening `Retry-After`/`RetryInfo` cooldowns with single half-open recovery probe and concurrency-safe cooldown preservation, full 8-question bounded evidence (`criterion_id`) & `E0` navigation, strict usage & dispatch accounting, DEL/surrogate/scheme output filtering, local-context cache isolation, exception-safe slot/`_inflight`/probe cleanup with fallback on post-provider errors, and A6 `next_actions` completeness/gate confidence checks aligned to `coverage_status="assessed"|"partial"`.
 - Verification after final edits: `test_a7_deep_advisor.py` + `test_analysis_api.py` (**24 passed**); scoped Ruff check and format check passed (prior 7-file gate before residual 4-fix batch: 90 passed; earlier full suite before directed corrections: 1,326 passed, 1 skipped).
@@ -386,3 +397,9 @@
 - Documented A6 route schemas, selectors, policy semantics, limitations and CLI behavior in `.ai/PHASE_4A_API_CONTRACT.md`.
 - Focused A6/A5 regression gate: 83 passed. Final full suite: 1,315 passed, 1 skipped in 199.95s; Ruff check, 249-file format check, compileall, and CRLF-aware diff check passed.
 - Corrected cumulative review ZIP, per-file hash inventory, ZIP integrity and worktree byte parity are recorded in the completion response; branch/HEAD retained and no stage, commit, push, reset, stash or clean operation was performed.
+# 2026-12-22 — Phase 4B B1 Final Completion Scope
+- Added deterministic project-owned suite generation and planning, loading the owned OpenAPI spec and project profile through existing generator/planning services with AI disabled.
+- Persisted plan approvals and revocations in a project-local SQLite repository; preserved plan/spec fingerprints, session actor provenance and stale-plan rejection.
+- Regression coverage includes project and plan isolation, context/spec inputs, generated suites/plans, approval/revocation, changed-fingerprint rejection, unavailable execution route and local auth/planning regressions.
+- Directed focused batch: **75 passed**; scoped Ruff/format and CRLF-aware diff passed. Full suite intentionally not run.
+- Project run analysis/comparison/coverage/mutation/quality/assistant/export is intentionally deferred to B2 with project-owned execution persistence; no B2 implementation or live execution was added.
