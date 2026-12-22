@@ -1,11 +1,28 @@
 from __future__ import annotations
 
 import socket
+import time
 
 import httpx
 import pytest
 
-from apiscope.web.pinned_transport import PinnedPublicTransport, _PinnedBackend
+from apiscope.web.pinned_transport import (
+    PinnedPublicTransport,
+    _PinnedBackend,
+    _resolve_public,
+)
+
+
+def test_public_dns_resolution_has_a_bounded_wait(monkeypatch):
+    def slow_resolve(*_args, **_kwargs):
+        time.sleep(1.2)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_resolve)
+    started = time.monotonic()
+    with pytest.raises(socket.gaierror, match="timed out"):
+        _resolve_public("api.example.test", 443)
+    assert time.monotonic() - started < 1.15
 
 
 class _Socket:
@@ -38,7 +55,14 @@ def test_pinned_backend_dials_validated_literal_address(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "address", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::ffff:93.184.216.34"]
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "168.63.129.16",
+        "::ffff:93.184.216.34",
+    ],
 )
 def test_pinned_backend_rejects_nonpublic_or_mapped_dns_answers(address, monkeypatch):
     monkeypatch.setattr(
@@ -49,6 +73,20 @@ def test_pinned_backend_rejects_nonpublic_or_mapped_dns_answers(address, monkeyp
     backend = _PinnedBackend(
         frozenset({("https", "api.example.test", 443)}),
         lambda _host, _port: ["93.184.216.34", address],
+    )
+    with pytest.raises(OSError, match="not entirely public"):
+        backend.connect_tcp("api.example.test", 443)
+
+
+def test_pinned_backend_rejects_azure_wireserver_dns_answer(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *_args, **_kwargs: pytest.fail("must not dial Azure WireServer"),
+    )
+    backend = _PinnedBackend(
+        frozenset({("https", "api.example.test", 443)}),
+        lambda _host, _port: ["168.63.129.16"],
     )
     with pytest.raises(OSError, match="not entirely public"):
         backend.connect_tcp("api.example.test", 443)

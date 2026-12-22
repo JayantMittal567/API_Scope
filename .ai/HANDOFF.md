@@ -1,3 +1,12 @@
+# Phase 4B B3 final directed completion handoff — 2026-12-22
+
+- Branch `feat/v1-projects-local-runner`; baseline HEAD `39ffd152b61e120fab0650194c8e9c51fcb3a2e8`. No commit, reset, stash or branch switch.
+- C1–C4 directed findings fixed; final C5 full backend **1404 passed, 2 skipped in 154.92s**, agent **38 passed in 2.51s**, Ruff/format/compileall/diff passed. Discovery deadline/cookie/DNS and proxy CSRF regressions are covered.
+- Fresh Windows x64 runner built with PyInstaller 6.15.0 and exercised through synthetic trusted-CA HTTPS pairing and idle lifecycle. Artifact SHA-256 `08bb9a5d163d4a54c5ae8bc9f6d9dfe6f944fe13bb6e78bad5955260f27de97e` (exact size/version and archive evidence in final report).
+- Production image built/smoke-tested, non-root, healthy, loopback-only and persistent across container recreation. Synthetic backup/isolated restore verified accounts, tenant isolation, project files, SQLite integrity and active runner persistence. Docker forwarding nftables guard is provided and syntax-checked; it was not applied to live Azure.
+- Synthetic backup `E:\APIScope\b3-backup-release\apiscope-20261222-172218` restored to `E:\APIScope\b3-restores\release-restore`; verified multiple accounts, tenant isolation, specification and active runner persistence.
+- A synthetic run was persisted through `RunRepository`, backed up and restored; `synthetic-backup-run-1` and its case count were read from the restored history DB.
+- C6 final corrected review archive: `E:\APIScope\ApiScope-Phase-4B-B3-Final-Corrected-20261222-172500.zip`; final response records hash/entry count/parity. Public execution remains disabled pending live Azure egress verification.
 # Phase 4B B2.2 Independent Audit & Directed Corrections (B22-F01–F04) — Complete 2026-12-22
 
 - **Branch & HEAD:** `feat/v1-projects-local-runner` at `f8e538b7d47a3d08ae0398c5757b7b4af6ec66c8` (all cumulative B2.2 changes preserved unstaged).
@@ -623,3 +632,13 @@ Review baseline and HEAD are 9a659ec7d18547b95f03721097663d7e2315269d on feat/st
 - Tightened public enqueue validation and evidence projection; verified no request bodies/auth/credential headers/query params/mixed origins or mutations enter public execution. Public mode remains off by default.
 - Directed consolidated gate (cloud runner/foundation, A5–A7 analysis, jobs, repository, pinned transport/public unit tests): **125 passed**. Ruff check/format, compileall and `git diff --check` passed.
 - Public execution uses a mocked target only in verification. Azure OS egress enforcement/activation remains B3. No commits or pushes.
+
+
+## B3 final directed completion — B3-A01 and B3-A02 (2026-12-22)
+
+- B3-A01: `scripts/install_docker_egress_guard.sh` validates a complete nft batch before atomic apply, changes only `inet apiscope_egress`, scopes input/forward hooks to `apiscope0`, rejects container-to-host new traffic and private/reserved/metadata/WireServer destinations, preserves established traffic, allows exact configured DNS and other public destinations, and blocks configured VM public-address hairpins. Its root-owned config and systemd unit are atomically replaced; the service is enabled before `docker.service`. `pinned_transport.py` rejects `168.63.129.16` as a literal and as any DNS answer.
+- Isolated Linux Docker bridge packet evidence: input guard blocked new TCP, preserved a TCP session established before apply, and allowed UDP/53 only to the configured resolver. An invalid nft batch was rejected with the active table unchanged; repeat apply succeeded. Shell syntax and nft syntax/apply passed. This did not packet-test host-side forwarding, Azure WireServer, metadata or the deployment VM.
+- B3-A02: staging script requires PowerShell 7+, emits a clear Windows PowerShell 5.1 error/exit 2, runs through documented `pwsh.exe`, disposes keys/certificates, removes its unique temporary stage on both paths, stops runner/server child processes, and restores `APISCOPE_AGENT_CONFIG`. The documented packaged-binary staging command passed; no runner rebuild was needed. Success left no new stage directory; failure-path cleanup and environment restoration were also exercised.
+- Final verification: pinned transport/discovery **23 passed**; backend **1406 passed, 2 skipped** (both unavailable Windows symlink creation); agent **38 passed**; Ruff check passed; formatter check passed (291 files); compileall, CRLF-aware `git diff --check`, staging cleanup, and isolated firewall checks passed.
+- Review archive: `E:\APIScope\ApiScope-Phase-4B-B3-Final-Audit-20261222-234238.zip`; per-file SHA-256 manifest and worktree parity verified after creation. Live VM forwarding/Azure packet tests and deployment-stage verification remain outstanding. Public cloud execution remains disabled.
+- Branch/HEAD: `feat/v1-projects-local-runner` / `39ffd152b61e120fab0650194c8e9c51fcb3a2e8`; no commit, push, deployment, or public execution enablement.

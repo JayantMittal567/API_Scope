@@ -67,9 +67,11 @@ from apiscope.web.auth import (
     token_hash,
     verify_password,
 )
+from apiscope.web.cloud_discovery import discover_openapi
 from apiscope.web.cloud_public import (
     CloudPublicWorker,
     PublicExecutionConfig,
+    authorize_public_project_execution,
     build_public_transport,
     normalize_public_origin,
 )
@@ -257,7 +259,42 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
     if root.is_symlink():
         raise ConfigurationError("Cloud data root cannot be a symlink.")
     db_path = root / "cloud.db"
-    ttl = 28800
+    try:
+        ttl = int(os.getenv("APISCOPE_SESSION_TTL_SECONDS", "28800"))
+    except ValueError as exc:
+        raise ConfigurationError(
+            "APISCOPE_SESSION_TTL_SECONDS must be an integer from 300 to 86400."
+        ) from exc
+    if not 300 <= ttl <= 86400:
+        raise ConfigurationError(
+            "APISCOPE_SESSION_TTL_SECONDS must be an integer from 300 to 86400."
+        )
+    trusted_frontend_origin = os.getenv("APISCOPE_TRUSTED_FRONTEND_ORIGIN", "").strip()
+    if config.environment == "production" and not trusted_frontend_origin:
+        raise ConfigurationError(
+            "Production cloud mode requires APISCOPE_TRUSTED_FRONTEND_ORIGIN."
+        )
+    if trusted_frontend_origin:
+        try:
+            trusted = urllib.parse.urlsplit(trusted_frontend_origin)
+            _ = trusted.port
+        except ValueError as exc:
+            raise ConfigurationError(
+                "APISCOPE_TRUSTED_FRONTEND_ORIGIN must be one exact HTTPS origin."
+            ) from exc
+        if (
+            trusted.scheme.casefold() != "https"
+            or not trusted.hostname
+            or trusted.username is not None
+            or trusted.password is not None
+            or trusted.path
+            or trusted.query
+            or trusted.fragment
+        ):
+            raise ConfigurationError(
+                "APISCOPE_TRUSTED_FRONTEND_ORIGIN must be one exact HTTPS origin."
+            )
+        trusted_frontend_origin = "https://" + trusted.netloc.casefold()
     try:
         secret = resolve_csrf_secret(os.getenv("APISCOPE_CSRF_SECRET"))
     except ValueError as exc:
@@ -405,17 +442,28 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
         if origin is not None:
             try:
                 parsed = urllib.parse.urlsplit(origin)
+                _ = parsed.port
             except ValueError:
                 raise HTTPException(403, detail={"code": "csrf_invalid"}) from None
             if (
-                not host
-                or not parsed.scheme
-                or not parsed.netloc
+                parsed.scheme.casefold() not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
                 or parsed.username is not None
                 or parsed.password is not None
+            ):
+                raise HTTPException(403, detail={"code": "csrf_invalid"})
+            same_backend_origin = not (
+                not host
                 or parsed.scheme.casefold() != request.url.scheme.casefold()
                 or parsed.netloc.casefold() != host.casefold()
-            ):
+            )
+            normalized_origin = (
+                f"{parsed.scheme.casefold()}://{parsed.netloc.casefold()}"
+            )
+            if not same_backend_origin and normalized_origin != trusted_frontend_origin:
                 raise HTTPException(403, detail={"code": "csrf_invalid"})
         if not verify_session_csrf_token(
             request.headers.get("x-csrf-token"),
@@ -689,6 +737,38 @@ def create_cloud_app(config: AppConfig) -> FastAPI:
                 raise HTTPException(
                     422, detail={"code": "invalid_specification"}
                 ) from None
+
+    @app.post("/api/projects/{project_id}/specification/discover")
+    def discover_project_specification(project_id: str, request: Request):
+        workspace = owned_root(project_id, request)
+        check_csrf(request)
+        project = repo().project(project_id, request.state.user_id)
+        authorized_origin = authorize_public_project_execution(
+            project, repo(), public_execution_config
+        )
+        path = workspace / "specs" / "openapi.yaml"
+        with file_lock(workspace):
+            if path.is_symlink():
+                raise HTTPException(422, detail={"code": "invalid_specification"})
+            if path.is_file():
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                raise HTTPException(
+                    409,
+                    detail={"code": "specification_exists", "current_sha256": digest},
+                )
+        candidate = discover_openapi(
+            authorized_origin, transport_factory=build_public_transport
+        )
+        with file_lock(workspace):
+            if path.is_symlink():
+                raise HTTPException(422, detail={"code": "invalid_specification"})
+            if path.exists():
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                raise HTTPException(
+                    409,
+                    detail={"code": "specification_exists", "current_sha256": digest},
+                )
+        return candidate
 
     @app.put("/api/projects/{project_id}/profile")
     def save_profile(project_id: str, payload: ContentInput, request: Request):

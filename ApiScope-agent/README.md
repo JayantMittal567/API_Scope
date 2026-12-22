@@ -8,6 +8,70 @@ The local runner pairs with an ApiScope Cloud project using a single-use pairing
 
 ## 1. Installation
 
+### Windows standalone release
+
+Windows users can run the versioned `ApiScope-Agent-<version>-windows-x64.exe`
+without installing Python. The release executable is built from this agent and
+the repository's installed `apiscope` core package; it does not include a project
+configuration, pairing token, secrets file, or user data. Releases are not
+code-signed. Verify the separately published `.sha256` file before running it:
+
+```powershell
+Get-FileHash .\ApiScope-Agent-0.1.0-windows-x64.exe -Algorithm SHA256
+Get-Content .\ApiScope-Agent-0.1.0-windows-x64.exe.sha256
+```
+
+The two SHA-256 values must match. Store the executable in a user-writable
+directory, then use that path in the commands below. Obtain a single-use pairing
+code from the intended ApiScope project and pair it with the HTTPS backend:
+
+```powershell
+& "$HOME\Downloads\ApiScope-Agent-0.1.0-windows-x64.exe" pair `
+  --cloud-url https://<BACKEND_DOMAIN> `
+  --code <SINGLE_USE_PAIRING_CODE>
+& "$HOME\Downloads\ApiScope-Agent-0.1.0-windows-x64.exe" allow-target http://127.0.0.1:8080
+& "$HOME\Downloads\ApiScope-Agent-0.1.0-windows-x64.exe" start
+```
+
+Inspect the paired project and authorized target with `status`; stop the
+foreground runner with `Ctrl+C` or run `stop` from another terminal. Remove an
+authorization with `revoke-target <origin>`. The executable keeps its protected
+configuration and status files under `%USERPROFILE%\.apiscope-agent` unless
+`--config` or `APISCOPE_AGENT_CONFIG` selects another path. Pairing tokens stay
+in that local config; target secrets stay in a local secrets file or process
+environment and are never uploaded.
+
+### Build a Windows x64 executable
+
+PowerShell 7+ (`pwsh.exe`) and a 64-bit Windows Python 3.11+ repository
+environment are required. Install the current core package and pinned build
+dependency, then build:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m pip install --no-build-isolation -e ".\ApiScope-agent[build]"
+pwsh.exe -NoProfile -File .\ApiScope-agent\scripts\build_windows.ps1
+```
+
+The command writes the executable and SHA-256 file to
+`ApiScope-agent\release\`; intermediate build files go to the ignored
+`ApiScope-agent\build\windows-x64\` directory. The output is a Windows x64
+artifact and is not code-signed. Rebuild and reverify the checksum for each
+release. The command includes the locally installed core implementation; it
+does not maintain a separate execution engine.
+
+PowerShell 7+ is required for the HTTPS staging helper. It exits with a clear
+error under Windows PowerShell 5.1. To exercise pairing and idle runner
+start/stop against a local HTTPS staging service with a generated synthetic
+trusted test CA, run:
+
+```powershell
+pwsh.exe -NoProfile -File .\ApiScope-agent\scripts\verify_windows_https_staging.ps1
+```
+
+The staging service accepts only synthetic credentials and returns no jobs; it
+does not dispatch traffic to a target API.
+
 Requires **Python 3.11+** and the core `apiscope` package installed from the repository root.
 
 From the repository root virtual environment (Windows PowerShell):

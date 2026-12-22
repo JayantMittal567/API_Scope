@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
+import queue
 import socket
 import ssl
+import threading
 from collections.abc import Callable, Iterable
 from urllib.parse import urlsplit
 
@@ -13,19 +15,38 @@ import httpx
 from httpcore._backends.sync import SyncStream
 
 Resolver = Callable[[str, int], Iterable[str]]
+_DNS_TIMEOUT_SECONDS = 1.0
+_DNS_SLOT = threading.Lock()
 
 
 def _resolve_public(host: str, port: int) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            item[4][0]
-            for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        )
-    )
+    if not _DNS_SLOT.acquire(blocking=False):
+        raise socket.gaierror("DNS resolution timed out")
+    answers: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
+
+    def resolve() -> None:
+        try:
+            values = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            answers.put((True, tuple(dict.fromkeys(item[4][0] for item in values))))
+        except Exception as exc:
+            answers.put((False, exc))
+        finally:
+            _DNS_SLOT.release()
+
+    threading.Thread(target=resolve, name="apiscope-dns", daemon=True).start()
+    try:
+        success, value = answers.get(timeout=_DNS_TIMEOUT_SECONDS)
+    except queue.Empty as exc:
+        raise socket.gaierror("DNS resolution timed out") from exc
+    if not success:
+        raise value
+    return value
 
 
 def _public_ip(value: str) -> bool:
     address = ipaddress.ip_address(value)
+    if address == ipaddress.ip_address("168.63.129.16"):
+        return False
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
         return False
     return address.is_global and not (
